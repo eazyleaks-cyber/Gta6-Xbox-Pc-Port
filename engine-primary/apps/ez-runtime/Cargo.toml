@@ -1,0 +1,45 @@
+[package]
+name = "ez-runtime"
+description = "Command-line front end: inspect, census, convert, run."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+ez-core.workspace = true
+ez-pe.workspace = true
+ez-loader.workspace = true
+ez-hle.workspace = true
+ez-shader = { workspace = true, features = ["host"] }
+ez-game.workspace = true
+anyhow.workspace = true
+blake3.workspace = true
+iced-x86.workspace = true
+memchr.workspace = true
+clap.workspace = true
+walkdir.workspace = true
+ez-tracy.workspace = true
+tracing.workspace = true
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_LibraryLoader", "Win32_System_SystemInformation"] }
+
+[features]
+# Debug-level logs and the debugging switches (frame capture, stack dumps,
+# the host debug layer, scripted keys). Off in a plain release build.
+diagnostics = [
+    "ez-core/diagnostics",
+    "ez-hle/diagnostics",
+    "ez-loader/diagnostics",
+    "ez-shader/diagnostics",
+]
+# A Tracy profiler client (`ez-tracy`): zones, frame marks, plots and
+# thread names for `tracy-profiler` or `tracy-capture` to read. Off in the
+# release and diag builds.
+tracy = ["ez-tracy/tracy"]
+# NVIDIA's Aftermath on Windows (`ez-gpu` `aftermath.rs`, `EZ_AFTERMATH`): built only
+# when asked for (`--features aftermath`).
+aftermath = ["ez-hle/aftermath"]
+
+[lints]
+workspace = true

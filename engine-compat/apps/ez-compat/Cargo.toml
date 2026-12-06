@@ -1,0 +1,37 @@
+[package]
+name = "ez-compat"
+description = "Command-line front end: inspect, census, convert, run."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+ez-compat-core.workspace = true
+ez-compat-pe.workspace = true
+ez-compat-loader.workspace = true
+ez-compat-hle.workspace = true
+ez-compat-shader = { workspace = true, features = ["host"] }
+ez-compat-game.workspace = true
+ez-compat-formats.workspace = true
+anyhow.workspace = true
+blake3.workspace = true
+memchr.workspace = true
+clap.workspace = true
+walkdir.workspace = true
+
+[features]
+# Debug-level logs and the debugging switches (frame capture, stack dumps,
+# the host debug layer, scripted keys). Off in a plain release build.
+diagnostics = [
+    "ez-compat-core/diagnostics",
+    "ez-compat-hle/diagnostics",
+    "ez-compat-loader/diagnostics",
+    "ez-compat-shader/diagnostics",
+]
+# mimalloc in place of Windows' heap (ez-compat-gpu).
+mimalloc = ["ez-compat-hle/mimalloc"]
+
+[lints]
+workspace = true

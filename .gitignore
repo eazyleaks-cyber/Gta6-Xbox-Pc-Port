@@ -1,0 +1,22 @@
+# Private (do not publish launcher or site source)
+launcher/
+site/
+
+# Dependencies & build outputs
+node_modules/
+target/
+dist/
+dist-build/
+dist-out/
+
+# Local secrets, certs, saves & logs
+.env
+*.cer
+*.log
+data/
+logs/
+cache/
+
+# IDE / OS
+.DS_Store
+Thumbs.db

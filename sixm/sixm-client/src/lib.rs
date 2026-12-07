@@ -8,7 +8,10 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering}
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
-use sixm_proto::{FLAG_NO_STOCK_BLIPS, FLAG_NO_STOCK_NPCS, Packet, PlayerState};
+use sixm_proto::{
+    FLAG_NO_STOCK_BLIPS, FLAG_NO_STOCK_NPCS, Packet, PlayerState, RosterMember, STATE_HAVE_PED,
+    SessionConfig, fnv1a32, fnv1a64,
+};
 
 const DLL_PROCESS_ATTACH: u32 = 1;
 const MEM_COMMIT: u32 = 0x1000;
@@ -54,6 +57,13 @@ static BLIPS_HIDDEN_TOTAL: AtomicU64 = AtomicU64::new(0);
 static NPCS_BLOCKED_TOTAL: AtomicU64 = AtomicU64::new(0);
 static CREATE_PED_LOGS: AtomicU32 = AtomicU32::new(0);
 static LAST_RTT_MS: AtomicU32 = AtomicU32::new(0);
+static SESSION_HOST_ID: AtomicU32 = AtomicU32::new(0);
+static SESSION_EPOCH: AtomicU32 = AtomicU32::new(0);
+static ROSTER_MEMBERS: LazyLock<Mutex<Vec<RosterMember>>> = LazyLock::new(|| Mutex::new(Vec::new()));
+static SESSION_CFG: LazyLock<Mutex<SessionConfig>> =
+    LazyLock::new(|| Mutex::new(SessionConfig::default()));
+static PEER_WAYPOINTS: LazyLock<Mutex<HashMap<u32, (f32, f32)>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 
 static LOCAL_X: AtomicU32 = AtomicU32::new(0);
 static LOCAL_Y: AtomicU32 = AtomicU32::new(0);
@@ -430,13 +440,39 @@ fn client_worker() {
     NO_STOCK_NPCS.store(env_no_npcs, Ordering::Relaxed);
 
     let player_name = std::env::var("EZ_SIXM_NAME").unwrap_or_else(|_| "ez-vi".to_string());
+    let session_id = std::env::var("EZ_SIXM_SESSION")
+        .ok()
+        .and_then(|v| {
+            let t = v.trim();
+            if t.is_empty() {
+                None
+            } else {
+                t.parse::<u32>().ok().or_else(|| Some(fnv1a32(t)))
+            }
+        })
+        .unwrap_or(0);
+    let password_hash = std::env::var("EZ_SIXM_PASSWORD")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .map(|v| fnv1a64(&v))
+        .unwrap_or(0);
+    let model_hash = std::env::var("EZ_SIXM_MODEL")
+        .ok()
+        .and_then(|v| {
+            let t = v.trim().trim_start_matches("0x");
+            u32::from_str_radix(t, 16).ok().or_else(|| v.trim().parse().ok())
+        })
+        .unwrap_or(0);
     let host = std::env::var("EZ_SIXM_HOST").unwrap_or_else(|_| "127.0.0.1:30120".to_string());
     let target = if host.contains(':') {
         host
     } else {
         format!("{host}:30120")
     };
-    log_line(&format!("[sixm-client] starting worker -> {target} (proto=v1)"));
+    log_line(&format!(
+        "[sixm-client] starting worker -> {target} (proto=v2 session=0x{session_id:08x})"
+    ));
 
     let Ok(sock) = UdpSocket::bind("0.0.0.0:0") else {
         log_line("[sixm-client] failed to bind local UDP socket");
@@ -462,8 +498,11 @@ fn client_worker() {
         }
 
         if net_id.is_none() && last_ping.elapsed() >= Duration::from_secs(1) {
-            let pkt = Packet::Hello {
+            let pkt = Packet::Join {
                 name: player_name.clone(),
+                session_id,
+                password_hash,
+                model_hash,
             }
             .encode();
             let _ = sock.send_to(&pkt, &target);
@@ -500,7 +539,11 @@ fn client_worker() {
                     vx,
                     vy,
                     vz,
-                    flags: u32::from(HAVE_PLAYER_PED.load(Ordering::Relaxed)),
+                    flags: if HAVE_PLAYER_PED.load(Ordering::Relaxed) {
+                        STATE_HAVE_PED
+                    } else {
+                        0
+                    },
                 })
                 .encode();
                 let _ = sock.send_to(&pkt, &target);
@@ -577,6 +620,74 @@ fn client_worker() {
                     }
                     Packet::Chat { name, text, .. } => {
                         log_line(&format!("[sixm-chat] <{name}> {text}"));
+                    }
+                    Packet::JoinDenied { reason } => {
+                        log_line(&format!("[sixm-client] join denied: {reason}"));
+                    }
+                    Packet::Roster {
+                        session_id: sid,
+                        epoch,
+                        host_id,
+                        config,
+                        members,
+                    } => {
+                        SESSION_HOST_ID.store(host_id, Ordering::Relaxed);
+                        SESSION_EPOCH.store(epoch, Ordering::Relaxed);
+                        if let Ok(mut cfg) = SESSION_CFG.lock() {
+                            *cfg = config;
+                        }
+                        let count = members.len();
+                        if let Ok(mut rm) = ROSTER_MEMBERS.lock() {
+                            *rm = members;
+                        }
+                        log_line(&format!(
+                            "[sixm-client] roster s=0x{sid:08x} v{epoch}: {count} members, host=#{host_id} ff={} sync={} rad={}m",
+                            config.friendly_fire, config.sync_world, config.shared_radius_m
+                        ));
+                    }
+                    Packet::TimeWeather {
+                        clock_hour,
+                        clock_min,
+                        clock_rate_ms,
+                        weather_hash,
+                    } => {
+                        log_line(&format!(
+                            "[sixm-client] time_weather {:02}:{:02} rate={clock_rate_ms}ms weather=0x{weather_hash:08x}",
+                            clock_hour, clock_min
+                        ));
+                    }
+                    Packet::Waypoint {
+                        net_id: pid,
+                        active,
+                        x,
+                        y,
+                    } => {
+                        if let Ok(mut wp) = PEER_WAYPOINTS.lock() {
+                            if active {
+                                wp.insert(pid, (x, y));
+                            } else {
+                                wp.remove(&pid);
+                            }
+                        }
+                        log_line(&format!(
+                            "[sixm-client] waypoint #{pid} active={active} ({x:.1}, {y:.1})"
+                        ));
+                    }
+                    Packet::Summon {
+                        from_id,
+                        target_id,
+                        x,
+                        y,
+                        z,
+                    } => {
+                        log_line(&format!(
+                            "[sixm-client] summon from=#{from_id} target=#{target_id} -> ({x:.1}, {y:.1}, {z:.1})"
+                        ));
+                    }
+                    Packet::WorldEvent { sender_id, kind } => {
+                        log_line(&format!(
+                            "[sixm-client] event from=#{sender_id}: {kind:?}"
+                        ));
                     }
                     _ => {}
                 }

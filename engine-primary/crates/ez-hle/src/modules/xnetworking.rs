@@ -61,6 +61,22 @@ const OFFLINE: ConnectivityHint = ConnectivityHint {
     roaming: false,
 };
 
+/// Opt-in SixM mode (`EZ_SIXM=1`): reports InternetAccess (level 3) on Ethernet (1).
+const ONLINE: ConnectivityHint = ConnectivityHint {
+    level: 3,
+    cost: 0,
+    interface_type: 1,
+    initialized: true,
+    approaching_data_limit: false,
+    over_data_limit: false,
+    roaming: false,
+};
+
+fn sixm_enabled() -> bool {
+    std::env::var_os("EZ_SIXM")
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+}
+
 type This = *const Object;
 
 extern "system" fn udp_port(_: This, out: *mut u16) -> HRESULT {
@@ -121,7 +137,7 @@ extern "system" fn verify_certificate(
 }
 
 extern "system" fn connectivity_hint(_: This, out: *mut ConnectivityHint) -> HRESULT {
-    put(out, OFFLINE)
+    put(out, if sixm_enabled() { ONLINE } else { OFFLINE })
 }
 
 /// The hint never changes offline, so the callback never runs.

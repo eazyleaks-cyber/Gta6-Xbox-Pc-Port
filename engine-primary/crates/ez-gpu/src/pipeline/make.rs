@@ -863,6 +863,14 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
     p
 }
 
+fn fast_boot() -> bool {
+    static FAST: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *FAST.get_or_init(|| {
+        std::env::var_os("EZ_FAST_BOOT")
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+    })
+}
+
 /// Queues every pipeline the list of earlier runs names
 /// (`super::created`), on a thread of its own, and starts the progress
 /// ([`progress`]). The title creates its first pipelines in its first
@@ -875,6 +883,11 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
 /// with fading draws but never use the mask. A first request for a new
 /// variant is handled by [`ready`], including its usual cache lookup.
 fn listed() {
+    if fast_boot() {
+        LISTED_QUEUED.store(true, Ordering::Relaxed);
+        tracing::info!("pipelines: EZ_FAST_BOOT=1, skipping 89k pre-queue");
+        return;
+    }
     HOLD.store(true, Ordering::Relaxed);
     let spawned = std::thread::Builder::new().name("ez-pipelines-listed".into()).spawn(|| {
         let began = Instant::now();
@@ -956,6 +969,10 @@ static AT_PHASES: AtomicBool = AtomicBool::new(false);
 /// returns at once; in a first run the title stands on its loading screen
 /// until the batch is made, the count at the top ([`progress`]).
 pub fn wait_until_all_made() {
+    if fast_boot() {
+        tracing::info!("pipelines: EZ_FAST_BOOT=1, skipping wait_until_all_made");
+        return;
+    }
     let began = Instant::now();
     let waiting = WAITING.load(Ordering::Relaxed);
     feeder();

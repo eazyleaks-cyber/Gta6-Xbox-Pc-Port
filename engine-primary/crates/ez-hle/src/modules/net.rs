@@ -128,14 +128,44 @@ fn raw_ip(addr: *const c_char, len: i32, kind: i32) -> Option<IpAddr> {
     }
 }
 
-fn loopback(ip: IpAddr) -> bool {
-    ip.to_canonical().is_loopback()
+fn sixm_hosts() -> Option<&'static [String]> {
+    static HOSTS: std::sync::OnceLock<Option<Vec<String>>> = std::sync::OnceLock::new();
+    HOSTS
+        .get_or_init(|| {
+            let val = std::env::var("EZ_SIXM_HOST").ok()?;
+            let list: Vec<String> = val
+                .split(',')
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+                .collect();
+            (!list.is_empty()).then_some(list)
+        })
+        .as_deref()
 }
 
-/// `localhost` or a loopback literal (bracketed IPv6 too).
+fn loopback(ip: IpAddr) -> bool {
+    let ip = ip.to_canonical();
+    if ip.is_loopback() {
+        return true;
+    }
+    sixm_hosts().is_some_and(|hosts| {
+        hosts
+            .iter()
+            .any(|h| h == "*" || h.parse::<IpAddr>().is_ok_and(|a| a.to_canonical() == ip))
+    })
+}
+
+/// `localhost` or a loopback literal (bracketed IPv6 too), plus `EZ_SIXM_HOST` entries.
 fn loopback_name(name: &str) -> bool {
     let bare = name.trim_start_matches('[').trim_end_matches(']');
-    bare.eq_ignore_ascii_case("localhost") || bare.parse().is_ok_and(loopback)
+    if bare.eq_ignore_ascii_case("localhost") || bare.parse().is_ok_and(loopback) {
+        return true;
+    }
+    sixm_hosts().is_some_and(|hosts| {
+        hosts
+            .iter()
+            .any(|h| h == "*" || h.eq_ignore_ascii_case(bare))
+    })
 }
 
 fn shown(addr: Option<impl ToString>) -> String {
@@ -180,7 +210,7 @@ fn resolvable(name: Option<String>) -> bool {
     match name {
         Some(name)
             if !(name.is_empty()
-                || name.eq_ignore_ascii_case("localhost")
+                || loopback_name(&name)
                 || name.parse::<IpAddr>().is_ok()) =>
         {
             once("name lookup blocked", name);

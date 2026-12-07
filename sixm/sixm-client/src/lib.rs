@@ -1,0 +1,603 @@
+use std::collections::HashMap;
+use std::ffi::c_void;
+use std::fs::OpenOptions;
+use std::io::Write;
+use std::net::UdpSocket;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{LazyLock, Mutex};
+use std::time::{Duration, Instant};
+
+use sixm_proto::{FLAG_NO_STOCK_BLIPS, FLAG_NO_STOCK_NPCS, Packet, PlayerState};
+
+const DLL_PROCESS_ATTACH: u32 = 1;
+const MEM_COMMIT: u32 = 0x1000;
+const MEM_RESERVE: u32 = 0x2000;
+const PAGE_EXECUTE_READWRITE: u32 = 0x40;
+
+const INGAME_TICK_RVA: usize = 0x0081_2620;
+const INGAME_TICK_SIG: [u8; 5] = [0x56, 0x48, 0x83, 0xEC, 0x30];
+const CREATE_PED_RVA: usize = 0x024A_6520;
+const CREATE_PED_SIG: [u8; 5] = [0x41, 0x57, 0x41, 0x56, 0x56];
+const MAP_MGR_RVA: usize = 0x074F_C260;
+const BLIP_POOL_RVA: usize = 0x07BC_6828;
+const BLIP_MGR_RVA: usize = 0x0999_ABD0;
+const GET_BLIP_BY_ID_RVA: usize = 0x00C1_A850;
+const LOCAL_PLAYER_MGR_RVA: usize = 0x0AB5_6E38;
+const HANDLE_TO_PED_RVA: usize = 0x04DA_6540;
+const ENTITY_POOL_RVA: usize = 0x099A_AFF8;
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn CreateThread(
+        attrs: *mut c_void,
+        stack_size: usize,
+        start: extern "system" fn(*mut c_void) -> u32,
+        param: *mut c_void,
+        flags: u32,
+        thread_id: *mut u32,
+    ) -> *mut c_void;
+    fn VirtualAlloc(addr: *mut c_void, size: usize, alloc_type: u32, protect: u32) -> *mut c_void;
+    fn VirtualProtect(addr: *mut c_void, size: usize, new_protect: u32, old_protect: *mut u32) -> i32;
+    fn FlushInstructionCache(proc: *mut c_void, base: *const c_void, size: usize) -> i32;
+    fn GetCurrentProcess() -> *mut c_void;
+}
+
+static TITLE_BASE: AtomicUsize = AtomicUsize::new(0);
+static ORIG_INGAME_TICK: AtomicUsize = AtomicUsize::new(0);
+static ORIG_CREATE_PED: AtomicUsize = AtomicUsize::new(0);
+static HOOK_INSTALLED: AtomicBool = AtomicBool::new(false);
+static NO_STOCK_BLIPS: AtomicBool = AtomicBool::new(true);
+static NO_STOCK_NPCS: AtomicBool = AtomicBool::new(true);
+static TICK_COUNT: AtomicU64 = AtomicU64::new(0);
+static BLIPS_HIDDEN_TOTAL: AtomicU64 = AtomicU64::new(0);
+static NPCS_BLOCKED_TOTAL: AtomicU64 = AtomicU64::new(0);
+static CREATE_PED_LOGS: AtomicU32 = AtomicU32::new(0);
+static LAST_RTT_MS: AtomicU32 = AtomicU32::new(0);
+
+static LOCAL_X: AtomicU32 = AtomicU32::new(0);
+static LOCAL_Y: AtomicU32 = AtomicU32::new(0);
+static LOCAL_Z: AtomicU32 = AtomicU32::new(0);
+static LOCAL_H: AtomicU32 = AtomicU32::new(0);
+static HAVE_PLAYER_PED: AtomicBool = AtomicBool::new(false);
+static PROBE_DONE: AtomicBool = AtomicBool::new(false);
+
+#[derive(Clone, Copy, Debug)]
+struct RemotePeer {
+    prev: PlayerState,
+    curr: PlayerState,
+    last_recv: Instant,
+}
+
+impl RemotePeer {
+    fn interpolated(&self, now: Instant) -> [f32; 4] {
+        let alpha = (now.duration_since(self.last_recv).as_secs_f32() / 0.033).clamp(0.0, 1.0);
+        let lerp = |a: f32, b: f32| a + (b - a) * alpha;
+        [
+            lerp(self.prev.x, self.curr.x),
+            lerp(self.prev.y, self.curr.y),
+            lerp(self.prev.z, self.curr.z),
+            lerp(self.prev.heading, self.curr.heading),
+        ]
+    }
+}
+
+static REMOTE_PEERS: LazyLock<Mutex<HashMap<u32, RemotePeer>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn log_line(msg: &str) {
+    let path = std::env::var_os("EZ_SIXM_LOG")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("sixm_client.log"));
+    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(path) {
+        let _ = writeln!(f, "{msg}");
+    }
+}
+
+#[inline]
+fn sane_ptr(p: usize) -> bool {
+    p >= 0x1_0000 && (p >> 48) == 0
+}
+
+fn read_title_base() -> Option<usize> {
+    let raw = std::env::var("EZ_TITLE_BASE").ok()?;
+    let hex = raw.trim().strip_prefix("0x").unwrap_or(raw.trim());
+    usize::from_str_radix(hex, 16).ok()
+}
+
+fn alloc_near(target: usize, size: usize) -> Option<*mut u8> {
+    let step = 0x1_0000usize;
+    let max_delta = 0x3FFF_0000usize;
+    let mut delta = step;
+    while delta <= max_delta {
+        for cand in [target.saturating_add(delta), target.saturating_sub(delta)] {
+            if cand < 0x1000_0000 {
+                continue;
+            }
+            let p = unsafe {
+                VirtualAlloc(
+                    cand as *mut c_void,
+                    size,
+                    MEM_COMMIT | MEM_RESERVE,
+                    PAGE_EXECUTE_READWRITE,
+                )
+            };
+            if !p.is_null() {
+                let diff = (p as isize) - (target as isize);
+                if diff.abs() < 0x7FFF_0000 {
+                    return Some(p as *mut u8);
+                }
+            }
+        }
+        delta = delta.saturating_add(step * 16);
+    }
+    None
+}
+
+unsafe fn write_abs_jmp(dst: *mut u8, target: usize) {
+    let bytes = target.to_le_bytes();
+    unsafe {
+        *dst.add(0) = 0xFF;
+        *dst.add(1) = 0x25;
+        *dst.add(2) = 0x00;
+        *dst.add(3) = 0x00;
+        *dst.add(4) = 0x00;
+        *dst.add(5) = 0x00;
+        for (i, b) in bytes.iter().enumerate() {
+            *dst.add(6 + i) = *b;
+        }
+    }
+}
+
+fn install_5byte_hook(
+    base: usize,
+    rva: usize,
+    expected: &[u8; 5],
+    orig_slot: &AtomicUsize,
+    hook_fn: usize,
+    name: &str,
+) -> bool {
+    let target = base + rva;
+    let sig = unsafe { std::slice::from_raw_parts(target as *const u8, expected.len()) };
+    let sig_ok = sig == expected;
+    log_line(&format!(
+        "[sixm-client] {name} (0x{target:x}) sig_ok={sig_ok}"
+    ));
+    if !sig_ok {
+        return false;
+    }
+    let Some(tramp) = alloc_near(target, 64) else {
+        log_line(&format!("[sixm-client] alloc_near failed for {name}"));
+        return false;
+    };
+    unsafe {
+        std::ptr::copy_nonoverlapping(target as *const u8, tramp, 5);
+        write_abs_jmp(tramp.add(5), target + 5);
+        let relay = tramp.add(32);
+        write_abs_jmp(relay, hook_fn);
+
+        orig_slot.store(tramp as usize, Ordering::Release);
+
+        let mut old_prot: u32 = 0;
+        if VirtualProtect(target as *mut c_void, 5, PAGE_EXECUTE_READWRITE, &mut old_prot) == 0 {
+            log_line(&format!("[sixm-client] VirtualProtect failed on {name}"));
+            return false;
+        }
+        let rel = ((relay as isize) - ((target + 5) as isize)) as i32;
+        let patch = [
+            0xE9,
+            (rel & 0xFF) as u8,
+            ((rel >> 8) & 0xFF) as u8,
+            ((rel >> 16) & 0xFF) as u8,
+            ((rel >> 24) & 0xFF) as u8,
+        ];
+        std::ptr::copy_nonoverlapping(patch.as_ptr(), target as *mut u8, 5);
+        let _ = VirtualProtect(target as *mut c_void, 5, old_prot, &mut old_prot);
+        let _ = FlushInstructionCache(GetCurrentProcess(), target as *const c_void, 5);
+    }
+    log_line(&format!("[sixm-client] {name} hook active"));
+    true
+}
+
+fn install_hooks(base: usize) -> bool {
+    log_line(&format!("[sixm-client] title mapped @ 0x{base:x}"));
+    let ok_tick = install_5byte_hook(
+        base,
+        INGAME_TICK_RVA,
+        &INGAME_TICK_SIG,
+        &ORIG_INGAME_TICK,
+        hook_ingame_tick as *const () as usize,
+        "ingame_tick",
+    );
+    let _ok_ped = install_5byte_hook(
+        base,
+        CREATE_PED_RVA,
+        &CREATE_PED_SIG,
+        &ORIG_CREATE_PED,
+        hook_create_ped as *const () as usize,
+        "create_ped",
+    );
+    if ok_tick {
+        HOOK_INSTALLED.store(true, Ordering::Release);
+    }
+    ok_tick
+}
+
+unsafe fn sample_local_player_and_filter_blips(base: usize) {
+    let map_mgr = unsafe { *((base + MAP_MGR_RVA) as *const usize) };
+    let mut player_blip_id: u32 = 0;
+
+    if sane_ptr(map_mgr) {
+        player_blip_id = unsafe { *((map_mgr + 0x490) as *const u32) };
+        let mut pos = [0.0f32; 4];
+
+        let blip_mgr = unsafe { *((base + BLIP_MGR_RVA) as *const usize) };
+        if sane_ptr(blip_mgr) && player_blip_id != 0 {
+            let get_blip: extern "C" fn(usize, u32) -> usize =
+                unsafe { std::mem::transmute(base + GET_BLIP_BY_ID_RVA) };
+            let blip = get_blip(blip_mgr, player_blip_id);
+            if sane_ptr(blip) {
+                let prov = unsafe { *((blip + 0xB0) as *const usize) };
+                if sane_ptr(prov) {
+                    let vtbl = unsafe { *(prov as *const usize) };
+                    if sane_ptr(vtbl) {
+                        let get_pos: extern "C" fn(usize, *mut [f32; 4], u32) =
+                            unsafe { std::mem::transmute(*((vtbl + 0x30) as *const usize)) };
+                        get_pos(prov, &mut pos, 1);
+                    }
+                }
+            }
+        }
+
+        if pos[0] == 0.0 && pos[1] == 0.0 && pos[2] == 0.0 {
+            pos = unsafe { *((map_mgr + 0x420) as *const [f32; 4]) };
+        }
+
+        if pos[0].is_finite() && pos[1].is_finite() && pos[2].is_finite() {
+            LOCAL_X.store(pos[0].to_bits(), Ordering::Relaxed);
+            LOCAL_Y.store(pos[1].to_bits(), Ordering::Relaxed);
+            LOCAL_Z.store(pos[2].to_bits(), Ordering::Relaxed);
+            LOCAL_H.store(pos[3].to_bits(), Ordering::Relaxed);
+        }
+    }
+
+    let lp_mgr = unsafe { *((base + LOCAL_PLAYER_MGR_RVA) as *const usize) };
+    if sane_ptr(lp_mgr) {
+        let ped_handle = unsafe { *((lp_mgr + 0x9C) as *const u32) };
+        if ped_handle != 0 {
+            let handle_to_ped: extern "C" fn(u32) -> usize =
+                unsafe { std::mem::transmute(base + HANDLE_TO_PED_RVA) };
+            let ped = handle_to_ped(ped_handle);
+            let ped_ok = sane_ptr(ped);
+            HAVE_PLAYER_PED.store(ped_ok, Ordering::Relaxed);
+            let px = f32::from_bits(LOCAL_X.load(Ordering::Relaxed));
+            let py = f32::from_bits(LOCAL_Y.load(Ordering::Relaxed));
+            let pz = f32::from_bits(LOCAL_Z.load(Ordering::Relaxed));
+            if ped_ok
+                && (px.abs() > 1.0 || py.abs() > 1.0)
+                && !PROBE_DONE.swap(true, Ordering::AcqRel)
+            {
+                let vtbl = unsafe { *(ped as *const usize) };
+                let vtbl_rva = vtbl.saturating_sub(base);
+                let mut pos_offs = Vec::new();
+                for off in (0x20..0x600).step_by(4) {
+                    let x = unsafe { *((ped + off) as *const f32) };
+                    let y = unsafe { *((ped + off + 4) as *const f32) };
+                    let z = unsafe { *((ped + off + 8) as *const f32) };
+                    if x.is_finite()
+                        && y.is_finite()
+                        && z.is_finite()
+                        && (x - px).abs() < 2.0
+                        && (y - py).abs() < 2.0
+                        && (z - pz).abs() < 4.0
+                    {
+                        pos_offs.push(format!("+0x{off:x}=({x:.2},{y:.2},{z:.2})"));
+                    }
+                }
+                let epool = unsafe { *((base + ENTITY_POOL_RVA) as *const usize) };
+                let mut epool_info = String::from("null");
+                if sane_ptr(epool) {
+                    let cap = unsafe { *((epool + 0x0C) as *const u32) };
+                    let cnt = unsafe { *((epool + 0x10) as *const u32) };
+                    let stride = unsafe { *((epool + 0x08) as *const u32) };
+                    epool_info = format!("cap={cap} cnt={cnt} stride=0x{stride:x}");
+                }
+                log_line(&format!(
+                    "[sixm-probe] ped=0x{ped:x} handle=0x{ped_handle:x} vtbl_rva=0x{vtbl_rva:x} pos_hits=[{}] epool=({epool_info})",
+                    pos_offs.join(", ")
+                ));
+            }
+        }
+    }
+
+    if NO_STOCK_BLIPS.load(Ordering::Relaxed) {
+        let pool = unsafe { *((base + BLIP_POOL_RVA) as *const usize) };
+        if sane_ptr(pool) {
+            let storage = unsafe { *(pool as *const usize) };
+            let item_size = unsafe { *((pool + 0x08) as *const u32) } as usize;
+            let capacity = unsafe { *((pool + 0x0C) as *const u32) } as usize;
+            let flags = unsafe { *((pool + 0x28) as *const usize) };
+            let free_mask = unsafe { *((pool + 0x30) as *const u32) };
+            if sane_ptr(storage)
+                && sane_ptr(flags)
+                && item_size >= 0x150
+                && item_size <= 0x1000
+                && capacity <= 0x1_0000
+            {
+                let mut hidden = 0u64;
+                for i in 0..capacity {
+                    let f = unsafe { *((flags as *const u32).add(i)) };
+                    if ((!f) & free_mask) != 0 {
+                        continue;
+                    }
+                    let blip = storage + i * item_size;
+                    let id = unsafe { *((blip + 0x140) as *const u32) };
+                    if id != 0 && id != player_blip_id {
+                        let active = (blip + 0x14A) as *mut u8;
+                        if unsafe { *active } != 0 {
+                            unsafe { *active = 0 };
+                            hidden += 1;
+                        }
+                    }
+                }
+                if hidden > 0 {
+                    BLIPS_HIDDEN_TOTAL.fetch_add(hidden, Ordering::Relaxed);
+                }
+            }
+        }
+    }
+}
+
+extern "C" fn hook_create_ped(model_idx: u32, pos_data: usize, spawn_mat: usize, pop_data: usize) -> usize {
+    let pop_type = if sane_ptr(pop_data) {
+        unsafe { *((pop_data + 4) as *const u32) }
+    } else {
+        0
+    };
+    let blocked = NO_STOCK_NPCS.load(Ordering::Relaxed) && (2..=5).contains(&pop_type);
+    if CREATE_PED_LOGS.fetch_add(1, Ordering::Relaxed) < 12 {
+        log_line(&format!(
+            "[sixm-ped] create_ped model=0x{model_idx:x} pop_type={pop_type} blocked={blocked}"
+        ));
+    }
+    if blocked {
+        NPCS_BLOCKED_TOTAL.fetch_add(1, Ordering::Relaxed);
+        return 0;
+    }
+    let orig: extern "C" fn(u32, usize, usize, usize) -> usize =
+        unsafe { std::mem::transmute(ORIG_CREATE_PED.load(Ordering::Acquire)) };
+    orig(model_idx, pos_data, spawn_mat, pop_data)
+}
+
+extern "C" fn hook_ingame_tick(state: usize) {
+    let tick = TICK_COUNT.fetch_add(1, Ordering::Relaxed);
+    if tick % 2 == 0 {
+        let base = TITLE_BASE.load(Ordering::Acquire);
+        if sane_ptr(base) {
+            unsafe { sample_local_player_and_filter_blips(base) };
+        }
+    }
+    let orig: extern "C" fn(usize) =
+        unsafe { std::mem::transmute(ORIG_INGAME_TICK.load(Ordering::Acquire)) };
+    orig(state);
+}
+
+fn apply_snapshot(peers: &[PlayerState], my_id: Option<u32>) {
+    let Ok(mut map) = REMOTE_PEERS.lock() else {
+        return;
+    };
+    let now = Instant::now();
+    let mut seen = Vec::with_capacity(peers.len());
+    for &p in peers {
+        if my_id == Some(p.net_id) {
+            continue;
+        }
+        seen.push(p.net_id);
+        match map.get_mut(&p.net_id) {
+            Some(entry) => {
+                entry.prev = entry.curr;
+                entry.curr = p;
+                entry.last_recv = now;
+            }
+            None => {
+                map.insert(
+                    p.net_id,
+                    RemotePeer {
+                        prev: p,
+                        curr: p,
+                        last_recv: now,
+                    },
+                );
+                log_line(&format!(
+                    "[sixm-client] + remote peer #{} @ ({:.2}, {:.2}, {:.2})",
+                    p.net_id, p.x, p.y, p.z
+                ));
+            }
+        }
+    }
+    map.retain(|id, _| seen.contains(id));
+}
+
+fn client_worker() {
+    if !std::env::var_os("EZ_SIXM")
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+    {
+        return;
+    }
+    let env_no_blips = !std::env::var("EZ_SIXM_NO_STOCK_BLIPS").is_ok_and(|v| v.trim() == "0");
+    let env_no_npcs = !std::env::var("EZ_SIXM_NO_STOCK_NPCS").is_ok_and(|v| v.trim() == "0");
+    NO_STOCK_BLIPS.store(env_no_blips, Ordering::Relaxed);
+    NO_STOCK_NPCS.store(env_no_npcs, Ordering::Relaxed);
+
+    let player_name = std::env::var("EZ_SIXM_NAME").unwrap_or_else(|_| "ez-vi".to_string());
+    let host = std::env::var("EZ_SIXM_HOST").unwrap_or_else(|_| "127.0.0.1:30120".to_string());
+    let target = if host.contains(':') {
+        host
+    } else {
+        format!("{host}:30120")
+    };
+    log_line(&format!("[sixm-client] starting worker -> {target} (proto=v1)"));
+
+    let Ok(sock) = UdpSocket::bind("0.0.0.0:0") else {
+        log_line("[sixm-client] failed to bind local UDP socket");
+        return;
+    };
+    let _ = sock.set_read_timeout(Some(Duration::from_millis(25)));
+
+    let start = Instant::now();
+    let mut net_id: Option<u32> = None;
+    let mut last_ping = Instant::now() - Duration::from_secs(10);
+    let mut last_state = Instant::now();
+    let mut last_stats = Instant::now();
+    let mut prev_pos = [0.0f32; 3];
+    let mut seq_tick: u32 = 0;
+    let mut buf = [0u8; 4096];
+
+    loop {
+        if !HOOK_INSTALLED.load(Ordering::Acquire) {
+            if let Some(base) = read_title_base() {
+                TITLE_BASE.store(base, Ordering::Release);
+                install_hooks(base);
+            }
+        }
+
+        if net_id.is_none() && last_ping.elapsed() >= Duration::from_secs(1) {
+            let pkt = Packet::Hello {
+                name: player_name.clone(),
+            }
+            .encode();
+            let _ = sock.send_to(&pkt, &target);
+            last_ping = Instant::now();
+        } else if net_id.is_some() && last_ping.elapsed() >= Duration::from_secs(3) {
+            let pkt = Packet::Ping {
+                client_ms: start.elapsed().as_millis() as u64,
+            }
+            .encode();
+            let _ = sock.send_to(&pkt, &target);
+            last_ping = Instant::now();
+        }
+
+        if let Some(id) = net_id {
+            let elapsed = last_state.elapsed();
+            if elapsed >= Duration::from_millis(33) {
+                let dt = elapsed.as_secs_f32().max(0.001);
+                let x = f32::from_bits(LOCAL_X.load(Ordering::Relaxed));
+                let y = f32::from_bits(LOCAL_Y.load(Ordering::Relaxed));
+                let z = f32::from_bits(LOCAL_Z.load(Ordering::Relaxed));
+                let h = f32::from_bits(LOCAL_H.load(Ordering::Relaxed));
+                let vx = (x - prev_pos[0]) / dt;
+                let vy = (y - prev_pos[1]) / dt;
+                let vz = (z - prev_pos[2]) / dt;
+                prev_pos = [x, y, z];
+                seq_tick = seq_tick.wrapping_add(1);
+                let pkt = Packet::State(PlayerState {
+                    net_id: id,
+                    tick: seq_tick,
+                    x,
+                    y,
+                    z,
+                    heading: h,
+                    vx,
+                    vy,
+                    vz,
+                    flags: u32::from(HAVE_PLAYER_PED.load(Ordering::Relaxed)),
+                })
+                .encode();
+                let _ = sock.send_to(&pkt, &target);
+                last_state = Instant::now();
+            }
+        }
+
+        if last_stats.elapsed() >= Duration::from_secs(10) {
+            last_stats = Instant::now();
+            let x = f32::from_bits(LOCAL_X.load(Ordering::Relaxed));
+            let y = f32::from_bits(LOCAL_Y.load(Ordering::Relaxed));
+            let z = f32::from_bits(LOCAL_Z.load(Ordering::Relaxed));
+            let hidden = BLIPS_HIDDEN_TOTAL.swap(0, Ordering::Relaxed);
+            let blocked_npcs = NPCS_BLOCKED_TOTAL.swap(0, Ordering::Relaxed);
+            let ticks = TICK_COUNT.load(Ordering::Relaxed);
+            let ped_ok = HAVE_PLAYER_PED.load(Ordering::Relaxed);
+            let rtt = LAST_RTT_MS.load(Ordering::Relaxed);
+            let now = Instant::now();
+            let peers_info = REMOTE_PEERS
+                .lock()
+                .map(|m| {
+                    let count = m.len();
+                    let sample = m
+                        .values()
+                        .next()
+                        .map(|p| {
+                            let ip = p.interpolated(now);
+                            format!("({:.1},{:.1},{:.1})", ip[0], ip[1], ip[2])
+                        })
+                        .unwrap_or_else(|| "none".to_string());
+                    (count, sample)
+                })
+                .unwrap_or((0, "none".to_string()));
+            log_line(&format!(
+                "[sixm-client] tick={ticks} ped={ped_ok} pos=({x:.1},{y:.1},{z:.1}) rtt={rtt}ms blips_hidden={hidden} npcs_blocked={blocked_npcs} remote_peers={} sample={}",
+                peers_info.0, peers_info.1
+            ));
+        }
+
+        if let Ok((n, from)) = sock.recv_from(&mut buf) {
+            if let Some(pkt) = Packet::decode(&buf[..n]) {
+                match pkt {
+                    Packet::Welcome {
+                        net_id: id,
+                        server_tick,
+                        world_flags,
+                    } => {
+                        if net_id != Some(id) {
+                            net_id = Some(id);
+                            if env_no_blips {
+                                NO_STOCK_BLIPS.store(
+                                    (world_flags & FLAG_NO_STOCK_BLIPS) != 0,
+                                    Ordering::Relaxed,
+                                );
+                            }
+                            if env_no_npcs {
+                                NO_STOCK_NPCS.store(
+                                    (world_flags & FLAG_NO_STOCK_NPCS) != 0,
+                                    Ordering::Relaxed,
+                                );
+                            }
+                            log_line(&format!(
+                                "[sixm-client] connected #{id} @ {from} (tick={server_tick} flags=0x{world_flags:x})"
+                            ));
+                        }
+                    }
+                    Packet::Pong { client_ms, .. } => {
+                        let now_ms = start.elapsed().as_millis() as u64;
+                        let rtt = now_ms.saturating_sub(client_ms).min(u32::MAX as u64) as u32;
+                        LAST_RTT_MS.store(rtt, Ordering::Relaxed);
+                    }
+                    Packet::Snapshot { peers, .. } => {
+                        apply_snapshot(&peers, net_id);
+                    }
+                    Packet::Chat { name, text, .. } => {
+                        log_line(&format!("[sixm-chat] <{name}> {text}"));
+                    }
+                    _ => {}
+                }
+            }
+        } else {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
+extern "system" fn thread_entry(_: *mut c_void) -> u32 {
+    client_worker();
+    0
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn DllMain(_module: *mut c_void, reason: u32, _reserved: *mut c_void) -> i32 {
+    if reason == DLL_PROCESS_ATTACH {
+        unsafe {
+            let _ = CreateThread(std::ptr::null_mut(), 0, thread_entry, std::ptr::null_mut(), 0, std::ptr::null_mut());
+        }
+    }
+    1
+}

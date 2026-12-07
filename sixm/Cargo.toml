@@ -1,0 +1,3 @@
+[workspace]
+resolver = "3"
+members = ["sixm-proto", "sixm-server", "sixm-client"]

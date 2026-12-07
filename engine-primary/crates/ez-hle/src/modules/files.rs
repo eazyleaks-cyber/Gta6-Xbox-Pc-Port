@@ -13,10 +13,10 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 #![allow(clippy::too_many_arguments)]
 
-use std::ffi::{CStr, c_char, c_void};
-use std::os::windows::ffi::OsStrExt;
-use std::path::Path;
-use std::sync::{Mutex, MutexGuard};
+use std::ffi::{CStr, OsString, c_char, c_void};
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard, OnceLock};
 
 use windows_sys::Win32::Globalization::{CP_ACP, MultiByteToWideChar};
 use windows_sys::Win32::Storage::FileSystem::GetLogicalDrives;
@@ -135,28 +135,21 @@ fn verbatim(root: &[u16], tail: &[u16]) -> Vec<u16> {
     out
 }
 
-/// The host path, NUL-terminated, for `path` (without its NUL) if it is on
-/// a virtual drive.
-pub(crate) fn translate(path: &[u16]) -> Option<Vec<u16>> {
-    let (prefix, rest) = match path.strip_prefix(&VERBATIM[..]) {
-        Some(rest) => (&VERBATIM[..], rest),
-        None => (&[][..], path),
-    };
-    let &[letter, colon, ..] = rest else {
-        return None;
-    };
-    if colon != u16::from(b':') {
-        return None;
-    }
-    let letter = u8::try_from(letter).ok().filter(u8::is_ascii_alphabetic)?;
-    let letter = u16::from(letter.to_ascii_uppercase());
-    let drives = drives();
-    let (_, root) = drives.iter().find(|(l, _)| *l == letter)?;
-    let tail = &rest[2..];
+fn overlay_root() -> Option<&'static [u16]> {
+    static OVERLAY: OnceLock<Option<Vec<u16>>> = OnceLock::new();
+    OVERLAY
+        .get_or_init(|| {
+            let val = std::env::var_os("EZ_OVERLAY_DIR")?;
+            (!val.is_empty()).then(|| root_wide(Path::new(&val)))
+        })
+        .as_deref()
+}
+
+fn join_root(prefix: &[u16], root: &[u16], tail: &[u16]) -> Vec<u16> {
     if prefix.is_empty() && root.len() + tail.len() >= LONG {
         let mut out = verbatim(root, tail);
         out.push(0);
-        return Some(out);
+        return out;
     }
     let mut out = prefix.to_vec();
     out.extend_from_slice(root);
@@ -173,7 +166,35 @@ pub(crate) fn translate(path: &[u16]) -> Option<Vec<u16>> {
         }
     }));
     out.push(0);
-    Some(out)
+    out
+}
+
+/// The host path, NUL-terminated, for `path` (without its NUL) if it is on
+/// a virtual drive. Checks `EZ_OVERLAY_DIR` first for SixM/mod overrides.
+pub(crate) fn translate(path: &[u16]) -> Option<Vec<u16>> {
+    let (prefix, rest) = match path.strip_prefix(&VERBATIM[..]) {
+        Some(rest) => (&VERBATIM[..], rest),
+        None => (&[][..], path),
+    };
+    let &[letter, colon, ..] = rest else {
+        return None;
+    };
+    if colon != u16::from(b':') {
+        return None;
+    }
+    let letter = u8::try_from(letter).ok().filter(u8::is_ascii_alphabetic)?;
+    let letter = u16::from(letter.to_ascii_uppercase());
+    let drives = drives();
+    let (_, root) = drives.iter().find(|(l, _)| *l == letter)?;
+    let tail = &rest[2..];
+    if let Some(overlay) = overlay_root() {
+        let cand = join_root(prefix, overlay, tail);
+        let os = OsString::from_wide(&cand[..cand.len().saturating_sub(1)]);
+        if PathBuf::from(os).exists() {
+            return Some(cand);
+        }
+    }
+    Some(join_root(prefix, root, tail))
 }
 
 /// A title's wide path: the host path when it is on a virtual drive, else

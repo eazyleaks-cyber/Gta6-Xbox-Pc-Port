@@ -1,6 +1,6 @@
 # EZ VI
 
-**EZ VI** (by **Official Eazy**) is a Windows Direct3D 12 Xbox-to-PC translation runtime built with dual engines for maximum performance and hardware compatibility.
+**EZ VI** (by **Official Eazy**, originally launched as **Cold Project VI** — one of the earliest community Xbox-to-PC port projects) is a Windows Direct3D 12 Xbox-to-PC translation runtime and ecosystem built with dual engines for maximum performance and hardware compatibility.
 
 ---
 
@@ -35,3 +35,17 @@ cargo build --release --locked -p ez-runtime --manifest-path engine-primary/Carg
 # Compatibility Mode
 cargo build --release --locked -p ez-compat --manifest-path engine-compat/Cargo.toml
 ```
+
+---
+
+## Credits
+
+### Official Eazy / Cold Project VI (Core Team & Original Work)
+- **Official Eazy (`eazyleaks-cyber`)** — Project founder & lead (**Cold Project VI** -> **EZ VI**): dual-engine architecture (`engine-primary` + `engine-compat`), custom `ez-runtime` / `shader-replace` DXIL builds, **EZ VI Launcher**, **EZ-VI-Site**, **SixM** multiplayer framework (`sixm-proto`, `sixm-server`, `sixm_client`), and hardware testing.
+
+### Upstream Community Research & Open-Source Attribution
+- **[VIctory](https://github.com/Marvisak/VIctory)** — original Xbox Series compatibility layer foundation.
+- **[larp](https://github.com/larpcity/larp)** (`larpcity/larp` / `gamingwithhomie/larp`) & **[larp-dilih](https://github.com/RicerBoy/DropItLikeItsHot)** — D3D12, DirectStorage, DLSS, and XMA audio research & fixes.
+- **[larp-amd](https://github.com/iceboerg00/larp-amd)** — shadow-ray `SHIFT_STRUCTURE`, `Rule::LanePairs`, `R32_UINT` classifier fixes, and DPI scaling.
+- **[Darner](https://github.com/tyr0nsur/Darner)** — world-map mouse hooks and input refinements.
+- **[ReVictory-RDNA3](https://github.com/VGLALALA/ReVictory-RDNA3)** — RDNA3 compatibility and workflow research.

@@ -32,12 +32,16 @@ Official **Eazy / EZ VI** native Windows D3D12 compatibility runtime (`ez-runtim
 
 ---
 
-## Credits & Upstream Attribution
+## Credits
 
-EZ VI builds upon the open-source research and engineering of the Xbox-to-PC compatibility community:
+### Official Eazy / Cold Project VI (Original Work & Maintainers)
+- **Official Eazy (`eazyleaks-cyber`)** — Founded as **Cold Project VI**, evolved into **EZ VI**: dual-engine architecture (`engine-primary` + `engine-compat`), custom `ez-runtime` + `shader-replace` DXIL builds, **EZ VI Launcher**, **EZ-VI-Site**, **SixM** multiplayer (`sixm-proto`, `sixm-server`, `sixm_client`), and live hardware integration/testing.
+
+### Upstream Community Attribution
+EZ VI also incorporates and builds upon open-source research from:
 
 - **[VIctory](https://github.com/Marvisak/VIctory)** — original Xbox Series compatibility layer foundation.
-- **[larp](https://github.com/larpcity/larp)** (`larpcity/larp` / `gamingwithhomie/larp`) — community D3D12, shader translation, DirectStorage, and audio fixes (including `#722`, `#2231`, `#2537`).
+- **[larp](https://github.com/larpcity/larp)** (`larpcity/larp` / `gamingwithhomie/larp`) & **[larp-dilih](https://github.com/RicerBoy/DropItLikeItsHot)** — community D3D12, shader translation, DirectStorage, DLSS, and audio fixes (including `#722`, `#2231`, `#2537`, `f867ab9`).
 - **[larp-amd](https://github.com/iceboerg00/larp-amd)** (`iceboerg00/larp-amd`) — shadow-ray `SHIFT_STRUCTURE`, `Rule::LanePairs` 16x16 tiled shadow fix, `R32_UINT` classifier fixes, and DPI scaling fixes.
 - **[Darner](https://github.com/tyr0nsur/Darner)** — world-map mouse hooks and input refinements.
 - **[ReVictory-RDNA3](https://github.com/VGLALALA/ReVictory-RDNA3)** — RDNA3 compatibility and workflow research.

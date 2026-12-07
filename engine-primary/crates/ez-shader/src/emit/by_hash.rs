@@ -416,6 +416,14 @@ pub(super) fn current_lowering() -> Lowering {
 /// another form with it and stays as it was.
 pub(super) const STRIPPED_GONE: &[u64] = include!("by_hash/stripped_gone.rs");
 
+/// Clean-up passes held to these bits for these programs (`by_hash/opt_passes.rs`).
+const OPT_PASSES: &[(u64, u32)] = include!("by_hash/opt_passes.rs");
+
+/// The clean-up passes [`OPT_PASSES`] holds the program with hash `h` to, if any.
+pub(super) fn opt_passes_of(h: u64) -> Option<u32> {
+    OPT_PASSES.iter().find(|e| e.0 == h).map(|e| e.1)
+}
+
 /// Whether the program in `c` is one of [`STRIPPED_GONE`].
 pub(super) fn stripped_gone(c: &Container) -> bool {
     stripped_gone_of(hash(c))
@@ -546,6 +554,12 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
     }
     // (tag 7)
     any |= super::sites::feed(h, &mut f);
+    // [`OPT_PASSES`] (tag 9)
+    if let Some(passes) = opt_passes_of(h) {
+        f.u64(9);
+        f.u32(passes);
+        any = true;
+    }
     if any { *f.0.finalize().as_bytes() } else { NO_RULES }
 }
 

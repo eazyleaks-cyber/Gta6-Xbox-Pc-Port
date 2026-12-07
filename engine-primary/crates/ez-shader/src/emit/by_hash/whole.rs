@@ -21,6 +21,15 @@
     // Each host wave on its own gives the upper four rows of the tile their own box, tested
     // by lanes 32-63 against entries 32-63 only, and two paths through one tile.
     (0x0a5ecfee6b79e13b, Rule::WaveWide),
+    // The deferred lighting pass that writes the lit picture (1920 x 1088 RGBA16F, 240 x 136
+    // groups of 8 x 8: one console wave a tile). Without a rule the picture had flat 8 x 4-pixel
+    // blocks (one host wave of 32 lanes, half the tile) left unlit in shadowed and lit places
+    // alike (larp-dilih bf03889 / community patch).
+    (0xf0c9_1b4d_2578_f5bf, Rule::WaveWide),
+    // The one 64-lane program among the ray-traced local shadows' trace passes. One console wave
+    // of 64 an 8 x 8 tile (64 x 1 x 1, indirect over a tile list); without a rule each 8 x 4 half
+    // decided for the tile and left 8 x 4 blocks in local lights' shadows (larp-dilih bf03889).
+    (0xeb9a_057a_81d1_8c42, Rule::WaveWide),
     // The tiled shadow programs (`CS_ShadowRenderTiled*_9945271c`). A thread group is one
     // tile of the tile list (8 x 16 or 16 x 16 threads: two or four console waves); the code
     // steers the filtering of a wave's block of pixels by what its 64 lanes hold together,
@@ -226,4 +235,13 @@
     // this program's group grid, one host wave's tiles of one list, differing from frame to
     // frame. Under vkd3d-proton the same form lost none.
     (0x1aa2_47ed_3653_b616, Rule::LocalWaves),
+    // The deferred lighting pass that writes the lit picture (1920 x 1088 RGBA16F, 240 x 136
+    // groups of 8 x 8: one console wave a tile). Found from a frame capture (community patch,
+    // nullpaste.org/rAgI_uV_eEkj): without a rule the picture had flat 8 x 4-pixel blocks (one
+    // host wave of 32 lanes, half the tile) left unlit in shadowed and lit places alike.
+    (0xf0c9_1b4d_2578_f5bf, Rule::WaveWide),
+    // The one 64-lane program among the ray-traced local shadows' trace passes: one console wave
+    // of 64 per 8 x 8 tile; without WaveWide each 8 x 4 host wave wrote its own tile word,
+    // leaving 8 x 4 blocks in local lights' shadows when RT local shadows are above Low.
+    (0xeb9a_057a_81d1_8c42, Rule::WaveWide),
 ]

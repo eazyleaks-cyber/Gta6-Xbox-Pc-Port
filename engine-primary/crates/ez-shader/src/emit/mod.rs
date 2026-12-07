@@ -193,7 +193,11 @@ pub fn loop_report() -> bool {
 /// does).
 pub fn shader_opt() -> u32 {
     static PASSES: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    *PASSES.get_or_init(|| parse_shader_opt(std::env::var("EZ_SHADER_OPT").ok().as_deref()))
+    let all = *PASSES.get_or_init(|| parse_shader_opt(std::env::var("EZ_SHADER_OPT").ok().as_deref()));
+    match by_hash::opt_passes_of(by_hash::current_hash()) {
+        Some(passes) => all & passes,
+        None => all,
+    }
 }
 
 /// `EZ_SHADER_OPT`'s value; every pass when it is unset or

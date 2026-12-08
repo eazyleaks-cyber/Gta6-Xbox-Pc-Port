@@ -35,10 +35,14 @@ const CHEAT_SPAWN_VEHICLE_RVA: usize = 0x0301_1D30;
 const CLOCK_SET_TIME_RVA: usize = 0x01AB_9B20;
 const WEATHER_SET_NOW_PERSIST_RVA: usize = 0x0237_1E60;
 const VEHICLE_REQUEST_FIX_RVA: usize = 0x01D1_B1C0;
+const VEHICLE_DELETE_RVA: usize = 0x009E_A7E0;
 const PLAYER_VEHICLE_PTR_RVA: usize = 0x0AB7_60C8;
+const VT_SET_POSITION: usize = 0x178;
 
 static PENDING_TIME_WEATHER: Mutex<Option<(u8, u8, u32)>> = Mutex::new(None);
+static PENDING_TELEPORT: Mutex<Option<[f32; 3]>> = Mutex::new(None);
 static PENDING_FIX_VEH: AtomicBool = AtomicBool::new(false);
+static PENDING_DEL_VEH: AtomicBool = AtomicBool::new(false);
 static LOCAL_IN_VEH: AtomicBool = AtomicBool::new(false);
 static REMOTE_VEHICLES: Mutex<Vec<VehicleState>> = Mutex::new(Vec::new());
 
@@ -150,6 +154,57 @@ unsafe fn process_world_and_vehicle_actions(base: usize) {
             }
         } else {
             chat_push("[SixM] Not in a vehicle.");
+        }
+    }
+
+    if PENDING_DEL_VEH.swap(false, Ordering::AcqRel) {
+        if in_veh {
+            let del_ptr = base + VEHICLE_DELETE_RVA;
+            let sig_ok = unsafe { std::slice::from_raw_parts(del_ptr as *const u8, 4) } == [0x56, 0x48, 0x83, 0xEC];
+            if sig_ok {
+                let del_fn: extern "C" fn(usize) = unsafe { std::mem::transmute(del_ptr) };
+                del_fn(cur_veh);
+                chat_push("[SixM] Vehicle deleted.");
+            }
+        } else {
+            chat_push("[SixM] Not in a vehicle.");
+        }
+    }
+
+    if let Ok(mut tp) = PENDING_TELEPORT.lock()
+        && let Some([tx, ty, tz]) = tp.take()
+    {
+        let target_ent = if in_veh {
+            cur_veh
+        } else {
+            let lp_mgr = unsafe { *((base + LOCAL_PLAYER_MGR_RVA) as *const usize) };
+            let ped_handle = if sane_ptr(lp_mgr) {
+                unsafe { *((lp_mgr + 0x9C) as *const u32) }
+            } else {
+                0
+            };
+            if ped_handle != 0 {
+                let handle_to_ped: extern "C" fn(u32) -> usize =
+                    unsafe { std::mem::transmute(base + HANDLE_TO_PED_RVA) };
+                handle_to_ped(ped_handle)
+            } else {
+                0
+            }
+        };
+        if sane_ptr(target_ent) {
+            unsafe {
+                let vt = *(target_ent as *const usize);
+                if sane_ptr(vt) {
+                    let fptr = *((vt + VT_SET_POSITION) as *const usize);
+                    if sane_ptr(fptr) {
+                        let set_pos: extern "C" fn(usize, *const [f32; 4], bool, bool, bool) =
+                            std::mem::transmute(fptr);
+                        let pos4 = [tx, ty, tz, 0.0f32];
+                        set_pos(target_ent, &pos4, true, true, true);
+                        chat_push(&format!("[SixM] Teleported to ({tx:.1}, {ty:.1}, {tz:.1})"));
+                    }
+                }
+            }
         }
     }
 
@@ -793,8 +848,22 @@ fn client_worker() {
                 }
             } else if trimmed.eq_ignore_ascii_case("/fix") {
                 PENDING_FIX_VEH.store(true, Ordering::Release);
+            } else if trimmed.eq_ignore_ascii_case("/dv") {
+                PENDING_DEL_VEH.store(true, Ordering::Release);
+            } else if let Some(rest) = trimmed.strip_prefix("/tp ") {
+                let coords: Vec<f32> = rest
+                    .split_whitespace()
+                    .filter_map(|s| s.parse::<f32>().ok())
+                    .collect();
+                if coords.len() >= 3 && coords.iter().all(|v| v.is_finite()) {
+                    if let Ok(mut tp) = PENDING_TELEPORT.lock() {
+                        *tp = Some([coords[0], coords[1], coords[2]]);
+                    }
+                } else {
+                    chat_push("[SixM] Usage: /tp <x> <y> <z>");
+                }
             } else if trimmed.eq_ignore_ascii_case("/help") {
-                chat_push("[SixM] Commands: /car <name>, /fix, /time <hh> [mm], /weather <id>, /players");
+                chat_push("[SixM] /car <name>, /fix, /dv, /tp <x> <y> <z>, /time <hh> [mm], /weather <id>, /players");
             } else if trimmed.eq_ignore_ascii_case("/players") {
                 if let Ok(rm) = ROSTER_MEMBERS.lock() {
                     let list: Vec<String> = rm.iter().map(|m| format!("#{} {}", m.net_id, m.name)).collect();
@@ -969,6 +1038,11 @@ fn client_worker() {
                         y,
                         z,
                     } => {
+                        if target_id == 0 || Some(target_id) == net_id {
+                            if let Ok(mut tp) = PENDING_TELEPORT.lock() {
+                                *tp = Some([x, y, z]);
+                            }
+                        }
                         log_line(&format!(
                             "[sixm-client] summon from=#{from_id} target=#{target_id} -> ({x:.1}, {y:.1}, {z:.1})"
                         ));

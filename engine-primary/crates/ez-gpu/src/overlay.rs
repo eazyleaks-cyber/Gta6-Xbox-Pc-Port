@@ -15,6 +15,7 @@
 //! on the recording threads.
 
 mod font;
+pub mod chat;
 pub mod perf;
 
 use std::sync::Mutex;
@@ -95,9 +96,10 @@ enum Place {
     Middle = 0,
     Corner = 1,
     Top = 2,
+    Chat = 3,
 }
 
-const PLACES: [Place; 3] = [Place::Middle, Place::Corner, Place::Top];
+const PLACES: [Place; 4] = [Place::Middle, Place::Corner, Place::Top, Place::Chat];
 
 /// A place's panel: whether it shows, and the panel with its number (one
 /// more at each show, over all places).
@@ -118,7 +120,7 @@ enum Content {
     Painted(Painter),
 }
 
-static SLOTS: [Slot; 3] = [const { Slot { shown: AtomicBool::new(false), panel: Mutex::new(None) } }; 3];
+static SLOTS: [Slot; 4] = [const { Slot { shown: AtomicBool::new(false), panel: Mutex::new(None) } }; 4];
 /// Whether any panel shows: the one thing the present reads while none does.
 static SHOWN: AtomicBool = AtomicBool::new(false);
 /// Held while a place's flag and [`SHOWN`] change together, so that one
@@ -182,6 +184,14 @@ pub(crate) fn show_at_top(panel: Panel) {
 /// Shows no panel at the top from the next present on.
 pub(crate) fn hide_top() {
     take_away(Place::Top);
+}
+
+pub(crate) fn show_chat(panel: Panel) {
+    put(Place::Chat, panel);
+}
+
+pub(crate) fn hide_chat() {
+    take_away(Place::Chat);
 }
 
 /// Whether a panel is to be drawn.
@@ -885,7 +895,7 @@ mod copy {
         ((dpi as f32 / 96.0 * AT_96_DPI * stretch * 8.0).round() / 8.0).clamp(0.5, 4.0)
     }
 
-    static DRAWN: [Mutex<Option<Drawn>>; 3] = [const { Mutex::new(None) }; 3];
+    static DRAWN: [Mutex<Option<Drawn>>; 4] = [const { Mutex::new(None) }; 4];
 
     fn texel(format: DXGI_FORMAT) -> Option<Texel> {
         Some(match format {
@@ -946,7 +956,7 @@ mod copy {
                     (s > 0).then_some(())?;
                     (raster(panel, Look::menu(s)), 0)
                 }
-                Place::Corner | Place::Top => {
+                Place::Corner | Place::Top | Place::Chat => {
                     let look = Look::corner(corner_scale(height));
                     let (w, h) = size(panel, &look);
                     (look.px(w + 2 * CORNER_INSET) <= width && look.px(h + 2 * CORNER_INSET) <= height).then_some(())?;
@@ -1011,6 +1021,7 @@ mod copy {
             Place::Middle => ((width - f.Width) / 2, (height - f.Height) / 2),
             Place::Corner => (inset, inset),
             Place::Top => ((width - f.Width) / 2, inset),
+            Place::Chat => (inset, height.saturating_sub(f.Height + inset + height / 4)),
         };
         let from = D3D12_TEXTURE_COPY_LOCATION {
             // SAFETY: a borrowed pointer the location never releases.

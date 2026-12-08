@@ -333,6 +333,74 @@ fn perf_key(mut keys: Vec<KeyState>) -> Vec<KeyState> {
     keys
 }
 
+fn vk_to_chat_char(vk: u8, shift: bool) -> Option<char> {
+    match vk {
+        0x20 => Some(' '),
+        0x30..=0x39 => Some(vk as char),
+        0x41..=0x5A => Some(if shift { vk as char } else { (vk + 32) as char }),
+        0xBA => Some(if shift { ':' } else { ';' }),
+        0xBC => Some(','),
+        0xBD => Some(if shift { '_' } else { '-' }),
+        0xBE => Some('.'),
+        0xBF => Some(if shift { '?' } else { '/' }),
+        _ => None,
+    }
+}
+
+/// FiveM-style `T` toggle for SixM chat (`ez_gpu::overlay::chat`).
+fn chat_keys(mut keys: Vec<KeyState>, menu_active: bool) -> Vec<KeyState> {
+    const VK_T: u8 = 0x54;
+    use std::sync::atomic::AtomicU64;
+    static PREV_DOWN: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+    let mut cur_mask = [0u64; 4];
+    for k in &keys {
+        let idx = (k.virtual_key >> 6) as usize;
+        let bit = 1u64 << (k.virtual_key & 63);
+        cur_mask[idx] |= bit;
+    }
+
+    let was_t = (PREV_DOWN[(VK_T >> 6) as usize].load(Ordering::Relaxed) & (1u64 << (VK_T & 63))) != 0;
+    let is_t = (cur_mask[(VK_T >> 6) as usize] & (1u64 << (VK_T & 63))) != 0;
+    let shift = keys.iter().any(|k| matches!(k.virtual_key, 0x10 | 0xA0 | 0xA1));
+    let ctrl_alt = keys.iter().any(|k| matches!(k.virtual_key, 0x11 | 0xA2 | 0xA3 | 0x12 | 0xA4 | 0xA5));
+
+    if !menu_active && !ez_gpu::overlay::chat::is_open() {
+        if is_t && !was_t && !ctrl_alt {
+            ez_gpu::overlay::chat::toggle();
+            keys.retain(|k| k.virtual_key != VK_T);
+        }
+    } else if ez_gpu::overlay::chat::is_open() {
+        for word in 0..4 {
+            let prev = PREV_DOWN[word].load(Ordering::Relaxed);
+            let newly = cur_mask[word] & !prev;
+            if newly != 0 {
+                for bit in 0..64 {
+                    if (newly & (1u64 << bit)) != 0 {
+                        let vk = ((word * 64) + bit) as u8;
+                        match vk {
+                            0x1B => ez_gpu::overlay::chat::close(),
+                            0x0D => ez_gpu::overlay::chat::submit(),
+                            0x08 => ez_gpu::overlay::chat::backspace(),
+                            _ => {
+                                if let Some(ch) = vk_to_chat_char(vk, shift) {
+                                    ez_gpu::overlay::chat::push_char(ch);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        keys.clear();
+    }
+
+    for word in 0..4 {
+        PREV_DOWN[word].store(cur_mask[word], Ordering::Relaxed);
+    }
+    keys
+}
+
 /// Diagnostics: F7 captures the next frame with its targets
 /// (`ez_gpu::capture::key`); F8, while the pass recorder is on
 /// (`ez_gpu::passrec`), starts or stops its continuous recording. The
@@ -753,7 +821,9 @@ impl Hub {
         let keys = perf_key(keys);
         // Neutralise mapped mouse buttons as well as host keys/pads while
         // the settings overlay or pipeline prewarm owns input.
-        let blocked = menu_input(&pads, &keys) || ez_gpu::pipeline::holding_input();
+        let menu_active = menu_input(&pads, &keys);
+        let keys = chat_keys(keys, menu_active);
+        let blocked = menu_active || ez_gpu::overlay::chat::is_open() || ez_gpu::pipeline::holding_input();
         let events = self.state().poll(&self.devices, pads, keys, blocked);
         stats::polled();
         self.deliver(events);

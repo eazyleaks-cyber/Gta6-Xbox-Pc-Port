@@ -29,6 +29,39 @@ const GET_BLIP_BY_ID_RVA: usize = 0x00C1_A850;
 const LOCAL_PLAYER_MGR_RVA: usize = 0x0AB5_6E38;
 const HANDLE_TO_PED_RVA: usize = 0x04DA_6540;
 const ENTITY_POOL_RVA: usize = 0x099A_AFF8;
+const REQUEST_MODEL_RVA: usize = 0x0446_1060;
+const HAS_MODEL_LOADED_RVA: usize = 0x04F1_6110;
+const CHEAT_SPAWN_VEHICLE_RVA: usize = 0x0301_1D30;
+
+#[repr(C)]
+struct CallContext {
+    args: *mut u64,
+    results: *mut u64,
+    arg_cells: u32,
+    result_cells: u32,
+    rest: [u64; 16],
+}
+
+fn joaat(s: &str) -> u32 {
+    let mut hash: u32 = 0;
+    for b in s.bytes() {
+        hash = hash.wrapping_add(u32::from(b.to_ascii_lowercase()));
+        hash = hash.wrapping_add(hash << 10);
+        hash ^= hash >> 6;
+    }
+    hash = hash.wrapping_add(hash << 3);
+    hash ^= hash >> 11;
+    hash = hash.wrapping_add(hash << 15);
+    hash
+}
+
+struct PendingSpawn {
+    model: u64,
+    requested: bool,
+    started: Instant,
+}
+
+static PENDING_SPAWN: Mutex<Option<PendingSpawn>> = Mutex::new(None);
 
 #[link(name = "kernel32")]
 unsafe extern "system" {
@@ -44,6 +77,101 @@ unsafe extern "system" {
     fn VirtualProtect(addr: *mut c_void, size: usize, new_protect: u32, old_protect: *mut u32) -> i32;
     fn FlushInstructionCache(proc: *mut c_void, base: *const c_void, size: usize) -> i32;
     fn GetCurrentProcess() -> *mut c_void;
+    fn GetModuleHandleA(name: *const u8) -> *mut c_void;
+    fn GetProcAddress(module: *mut c_void, name: *const u8) -> *mut c_void;
+}
+
+fn chat_push(msg: &str) {
+    type PushFn = unsafe extern "C" fn(*const u8, usize);
+    static FN: LazyLock<Option<PushFn>> = LazyLock::new(|| unsafe {
+        let m = GetModuleHandleA(std::ptr::null());
+        if m.is_null() {
+            return None;
+        }
+        let p = GetProcAddress(m, b"ez_chat_push_message\0".as_ptr());
+        if p.is_null() {
+            None
+        } else {
+            Some(std::mem::transmute::<*mut c_void, PushFn>(p))
+        }
+    });
+    if let Some(f) = *FN {
+        let bytes = msg.as_bytes();
+        unsafe { f(bytes.as_ptr(), bytes.len()) };
+    }
+}
+
+fn chat_poll() -> Option<String> {
+    type PollFn = unsafe extern "C" fn(*mut u8, usize) -> usize;
+    static FN: LazyLock<Option<PollFn>> = LazyLock::new(|| unsafe {
+        let m = GetModuleHandleA(std::ptr::null());
+        if m.is_null() {
+            return None;
+        }
+        let p = GetProcAddress(m, b"ez_chat_poll_submitted\0".as_ptr());
+        if p.is_null() {
+            None
+        } else {
+            Some(std::mem::transmute::<*mut c_void, PollFn>(p))
+        }
+    });
+    let f = (*FN)?;
+    let mut buf = [0u8; 256];
+    let n = unsafe { f(buf.as_mut_ptr(), buf.len()) };
+    if n == 0 {
+        None
+    } else {
+        Some(String::from_utf8_lossy(&buf[..n]).into_owned())
+    }
+}
+
+unsafe fn process_pending_spawn(base: usize) {
+    let mut guard = match PENDING_SPAWN.lock() {
+        Ok(g) => g,
+        Err(_) => return,
+    };
+    let Some(mut req) = guard.take() else {
+        return;
+    };
+    if req.started.elapsed() > Duration::from_secs(6) {
+        chat_push("[SixM] Vehicle model load timed out.");
+        return;
+    }
+    unsafe {
+        let req_ptr = base + REQUEST_MODEL_RVA;
+        let has_ptr = base + HAS_MODEL_LOADED_RVA;
+        let spawn_ptr = base + CHEAT_SPAWN_VEHICLE_RVA;
+        let has_sig = std::slice::from_raw_parts(has_ptr as *const u8, 4) == [0x41, 0x57, 0x41, 0x56];
+        let spawn_sig = std::slice::from_raw_parts(spawn_ptr as *const u8, 4) == [0x56, 0x48, 0x81, 0xEC];
+        if !has_sig || !spawn_sig {
+            chat_push("[SixM] Vehicle spawner RVAs do not match binary.");
+            return;
+        }
+        if !req.requested {
+            let mut args = [req.model, 0u64];
+            let mut results = [0u64; 4];
+            let mut ctx = CallContext {
+                args: args.as_mut_ptr(),
+                results: results.as_mut_ptr(),
+                arg_cells: 2,
+                result_cells: 0,
+                rest: [0; 16],
+            };
+            let req_fn: extern "C" fn(*mut CallContext) = std::mem::transmute(req_ptr);
+            req_fn(&mut ctx);
+            req.requested = true;
+            *guard = Some(req);
+            return;
+        }
+        let has_loaded: extern "C" fn(u32) -> bool = std::mem::transmute(has_ptr);
+        if !has_loaded(req.model as u32) {
+            *guard = Some(req);
+            return;
+        }
+        let spawn_fn: extern "C" fn(u64) = std::mem::transmute(spawn_ptr);
+        spawn_fn(req.model);
+        chat_push(&format!("[SixM] Spawned 0x{:08X}", req.model as u32));
+    }
 }
 
 static TITLE_BASE: AtomicUsize = AtomicUsize::new(0);
@@ -320,6 +448,8 @@ unsafe fn sample_local_player_and_filter_blips(base: usize) {
         }
     }
 
+    unsafe { process_pending_spawn(base) };
+
     if NO_STOCK_BLIPS.load(Ordering::Relaxed) {
         let pool = unsafe { *((base + BLIP_POOL_RVA) as *const usize) };
         if sane_ptr(pool) {
@@ -583,6 +713,43 @@ fn client_worker() {
             ));
         }
 
+        while let Some(line) = chat_poll() {
+            let trimmed = line.trim();
+            if let Some(arg) = trimmed
+                .strip_prefix("/car ")
+                .or_else(|| trimmed.strip_prefix("/v "))
+                .or_else(|| trimmed.strip_prefix("/spawn "))
+            {
+                let arg = arg.trim();
+                let hash = if let Some(hex) = arg.strip_prefix("0x").or_else(|| arg.strip_prefix("0X")) {
+                    u32::from_str_radix(hex, 16).ok()
+                } else if !arg.is_empty() {
+                    Some(joaat(arg))
+                } else {
+                    None
+                };
+                if let Some(h) = hash {
+                    if let Ok(mut g) = PENDING_SPAWN.lock() {
+                        *g = Some(PendingSpawn {
+                            model: u64::from(h),
+                            requested: false,
+                            started: Instant::now(),
+                        });
+                    }
+                    chat_push(&format!("[SixM] Requesting vehicle '{arg}' (0x{h:08X})..."));
+                }
+            } else if let Some(id) = net_id
+                && !trimmed.is_empty()
+            {
+                let pkt = Packet::Chat {
+                    sender_id: id,
+                    name: player_name.clone(),
+                    text: trimmed.to_owned(),
+                };
+                let _ = sock.send_to(&pkt.encode(), &target);
+            }
+        }
+
         if let Ok((n, from)) = sock.recv_from(&mut buf) {
             if let Some(pkt) = Packet::decode(&buf[..n]) {
                 match pkt {
@@ -619,7 +786,9 @@ fn client_worker() {
                         apply_snapshot(&peers, net_id);
                     }
                     Packet::Chat { name, text, .. } => {
+                        let line = format!("{name}: {text}");
                         log_line(&format!("[sixm-chat] <{name}> {text}"));
+                        chat_push(&line);
                     }
                     Packet::JoinDenied { reason } => {
                         log_line(&format!("[sixm-client] join denied: {reason}"));

@@ -18,6 +18,17 @@ pub fn run(
     use ez_hle::{HleResolver, HostPolicy};
     use ez_loader::{BindReport, UnimplementedPolicy, WithTitleDlls};
 
+    // Prevent Windows DWM from ghosting the window or popping "Not Responding"
+    // during heavy first-run PipelineMake shader/PSO compilations.
+    #[cfg(windows)]
+    {
+        #[link(name = "user32")]
+        unsafe extern "system" {
+            fn DisableProcessWindowsGhosting();
+        }
+        unsafe { DisableProcessWindowsGhosting() };
+    }
+
     // A title that relaunched itself: the old process must be gone first.
     ez_hle::modules::lifecycle::wait_for_previous();
     let cfg = ez_core::Config::load()?;
@@ -48,6 +59,8 @@ pub fn run(
     // physical memory: one run's memory map).
     drop(prepared);
     ez_hle::runtime::set_main_image(image.base());
+    // SAFETY: set once right after mapping the title image for mod DLLs (SixM).
+    unsafe { std::env::set_var("EZ_TITLE_BASE", format!("0x{:x}", image.base())) };
     ez_hle::runtime::set_image_path(image.base(), exe);
     ez_hle::modules::kernel::set_title_args(exe, title_args);
     println!(

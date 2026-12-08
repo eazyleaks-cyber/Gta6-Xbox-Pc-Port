@@ -63,6 +63,27 @@ pub struct RosterMember {
     pub ping_ms: u16,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct VehicleState {
+    pub veh_net_id: u32,
+    pub owner_id: u32,
+    pub model_hash: u32,
+    pub x: f32,
+    pub y: f32,
+    pub z: f32,
+    pub heading: f32,
+    pub vx: f32,
+    pub vy: f32,
+    pub vz: f32,
+    pub seat: i8,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ResourceInfo {
+    pub name: String,
+    pub stream_files: u32,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum WorldEventKind {
     Explosion {
@@ -152,6 +173,15 @@ pub enum Packet {
     WorldEvent {
         sender_id: u32,
         kind: WorldEventKind,
+    },
+    VehicleSync {
+        server_tick: u32,
+        vehicles: Vec<VehicleState>,
+    },
+    ResourceManifest {
+        server_name: String,
+        max_clients: u16,
+        resources: Vec<ResourceInfo>,
     },
 }
 
@@ -412,6 +442,40 @@ impl Packet {
                     }
                 }
             }
+            Packet::VehicleSync { server_tick, vehicles } => {
+                buf.push(15);
+                buf.extend_from_slice(&server_tick.to_le_bytes());
+                let count = vehicles.len().min(64) as u16;
+                buf.extend_from_slice(&count.to_le_bytes());
+                for v in vehicles.iter().take(64) {
+                    buf.extend_from_slice(&v.veh_net_id.to_le_bytes());
+                    buf.extend_from_slice(&v.owner_id.to_le_bytes());
+                    buf.extend_from_slice(&v.model_hash.to_le_bytes());
+                    buf.extend_from_slice(&v.x.to_le_bytes());
+                    buf.extend_from_slice(&v.y.to_le_bytes());
+                    buf.extend_from_slice(&v.z.to_le_bytes());
+                    buf.extend_from_slice(&v.heading.to_le_bytes());
+                    buf.extend_from_slice(&v.vx.to_le_bytes());
+                    buf.extend_from_slice(&v.vy.to_le_bytes());
+                    buf.extend_from_slice(&v.vz.to_le_bytes());
+                    buf.push(v.seat as u8);
+                }
+            }
+            Packet::ResourceManifest {
+                server_name,
+                max_clients,
+                resources,
+            } => {
+                buf.push(16);
+                push_str(&mut buf, server_name, 64);
+                buf.extend_from_slice(&max_clients.to_le_bytes());
+                let count = resources.len().min(64) as u16;
+                buf.extend_from_slice(&count.to_le_bytes());
+                for r in resources.iter().take(64) {
+                    push_str(&mut buf, &r.name, 48);
+                    buf.extend_from_slice(&r.stream_files.to_le_bytes());
+                }
+            }
         }
         buf
     }
@@ -538,6 +602,44 @@ impl Packet {
                     _ => return None,
                 };
                 Some(Packet::WorldEvent { sender_id, kind })
+            }
+            15 => {
+                let server_tick = read_u32(&mut cur)?;
+                let count = read_u16(&mut cur)? as usize;
+                let mut vehicles = Vec::with_capacity(count.min(64));
+                for _ in 0..count {
+                    vehicles.push(VehicleState {
+                        veh_net_id: read_u32(&mut cur)?,
+                        owner_id: read_u32(&mut cur)?,
+                        model_hash: read_u32(&mut cur)?,
+                        x: read_f32(&mut cur)?,
+                        y: read_f32(&mut cur)?,
+                        z: read_f32(&mut cur)?,
+                        heading: read_f32(&mut cur)?,
+                        vx: read_f32(&mut cur)?,
+                        vy: read_f32(&mut cur)?,
+                        vz: read_f32(&mut cur)?,
+                        seat: read_u8(&mut cur)? as i8,
+                    });
+                }
+                Some(Packet::VehicleSync { server_tick, vehicles })
+            }
+            16 => {
+                let server_name = read_str(&mut cur)?;
+                let max_clients = read_u16(&mut cur)?;
+                let count = read_u16(&mut cur)? as usize;
+                let mut resources = Vec::with_capacity(count.min(64));
+                for _ in 0..count {
+                    resources.push(ResourceInfo {
+                        name: read_str(&mut cur)?,
+                        stream_files: read_u32(&mut cur)?,
+                    });
+                }
+                Some(Packet::ResourceManifest {
+                    server_name,
+                    max_clients,
+                    resources,
+                })
             }
             _ => None,
         }

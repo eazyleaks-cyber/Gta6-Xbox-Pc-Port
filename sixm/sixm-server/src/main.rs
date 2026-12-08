@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use sixm_proto::{
     FLAG_FRIENDLY_FIRE, FLAG_NO_STOCK_BLIPS, FLAG_NO_STOCK_NPCS, FLAG_SHARE_WAYPOINTS,
-    FLAG_SYNC_WORLD, Packet, PlayerState, RosterMember, SessionConfig,
+    FLAG_SYNC_WORLD, Packet, PlayerState, ResourceInfo, RosterMember, SessionConfig, VehicleState,
 };
 
 #[derive(Clone, Debug)]
@@ -26,6 +26,67 @@ struct Session {
     epoch: u32,
     config: SessionConfig,
     time_weather: Option<(u8, u8, u32, u32)>,
+    vehicles: HashMap<u32, VehicleState>,
+}
+
+struct ServerCfg {
+    hostname: String,
+    max_clients: u16,
+    bind: String,
+    resources: Vec<ResourceInfo>,
+}
+
+fn load_server_cfg() -> ServerCfg {
+    let mut cfg = ServerCfg {
+        hostname: "EZ VI - Leonida FreeRoam".to_string(),
+        max_clients: 32,
+        bind: "127.0.0.1:30120".to_string(),
+        resources: Vec::new(),
+    };
+    let candidates = [
+        std::env::var("EZ_SIXM_CFG").ok().map(std::path::PathBuf::from),
+        Some(std::path::PathBuf::from("server.cfg")),
+        std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join("server.cfg"))),
+    ];
+    let Some(cfg_path) = candidates.into_iter().flatten().find(|p| p.exists()) else {
+        return cfg;
+    };
+    let base_dir = cfg_path.parent().unwrap_or_else(|| std::path::Path::new("."));
+    let Ok(text) = std::fs::read_to_string(&cfg_path) else {
+        return cfg;
+    };
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with("//") {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("sv_hostname ") {
+            cfg.hostname = rest.trim().trim_matches('"').to_string();
+        } else if let Some(rest) = line.strip_prefix("sv_maxclients ") {
+            if let Ok(n) = rest.trim().parse::<u16>() {
+                cfg.max_clients = n.max(1);
+            }
+        } else if let Some(rest) = line.strip_prefix("endpoint_add_udp ") {
+            cfg.bind = rest.trim().trim_matches('"').to_string();
+        } else if let Some(rest) = line.strip_prefix("ensure ").or_else(|| line.strip_prefix("start ")) {
+            let name = rest.trim();
+            if name.is_empty() {
+                continue;
+            }
+            let res_dir = base_dir.join("resources").join(name);
+            let stream_dir = res_dir.join("stream");
+            let stream_files = std::fs::read_dir(&stream_dir)
+                .map(|rd| rd.filter_map(Result::ok).filter(|e| e.path().is_file()).count() as u32)
+                .unwrap_or(0);
+            let has_manifest = res_dir.join("fxmanifest.lua").exists();
+            println!("[sixm-server] ensure {name} (manifest={has_manifest} stream_files={stream_files})");
+            cfg.resources.push(ResourceInfo {
+                name: name.to_string(),
+                stream_files,
+            });
+        }
+    }
+    cfg
 }
 
 fn env_flag(name: &str, default: bool) -> bool {
@@ -80,7 +141,14 @@ fn broadcast_roster(
 }
 
 fn main() -> std::io::Result<()> {
-    let bind = std::env::var("EZ_SIXM_BIND").unwrap_or_else(|_| "127.0.0.1:30120".to_string());
+    let srv_cfg = load_server_cfg();
+    let bind = std::env::var("EZ_SIXM_BIND").unwrap_or_else(|_| srv_cfg.bind.clone());
+    let manifest_pkt = Packet::ResourceManifest {
+        server_name: srv_cfg.hostname.clone(),
+        max_clients: srv_cfg.max_clients,
+        resources: srv_cfg.resources.clone(),
+    }
+    .encode();
     let friendly_fire = env_flag("EZ_SIXM_FRIENDLY_FIRE", true);
     let sync_world = env_flag("EZ_SIXM_SYNC_WORLD", true);
     let share_blips = env_flag("EZ_SIXM_SHARE_BLIPS", true);
@@ -106,7 +174,12 @@ fn main() -> std::io::Result<()> {
 
     let socket = UdpSocket::bind(&bind)?;
     socket.set_read_timeout(Some(Duration::from_millis(25)))?;
-    println!("[sixm-server] listening on {bind} (proto=v2 flags=0x{world_flags:x})");
+    println!(
+        "[sixm-server] '{}' listening on {bind} (max_clients={} resources={} proto=v2 flags=0x{world_flags:x})",
+        srv_cfg.hostname,
+        srv_cfg.max_clients,
+        srv_cfg.resources.len()
+    );
 
     let mut next_id: u32 = 1;
     let mut peers: HashMap<SocketAddr, Player> = HashMap::new();
@@ -162,6 +235,7 @@ fn main() -> std::io::Result<()> {
                                     share_waypoints,
                                 },
                                 time_weather: None,
+                                vehicles: HashMap::new(),
                             });
                             if is_new {
                                 session.epoch = session.epoch.wrapping_add(1);
@@ -173,6 +247,7 @@ fn main() -> std::io::Result<()> {
                             }
                             .encode();
                             let _ = socket.send_to(&reply, addr);
+                            let _ = socket.send_to(&manifest_pkt, addr);
                             if is_new {
                                 broadcast_roster(&socket, 0, session, &peers);
                                 if let Some((h, m, rate, w)) = session.time_weather {
@@ -249,6 +324,7 @@ fn main() -> std::io::Result<()> {
                                     share_waypoints,
                                 },
                                 time_weather: None,
+                                vehicles: HashMap::new(),
                             });
                             if is_new {
                                 session.epoch = session.epoch.wrapping_add(1);
@@ -260,6 +336,7 @@ fn main() -> std::io::Result<()> {
                             }
                             .encode();
                             let _ = socket.send_to(&reply, addr);
+                            let _ = socket.send_to(&manifest_pkt, addr);
                             if is_new {
                                 broadcast_roster(&socket, session_id, session, &peers);
                                 if let Some((h, m, rate, w)) = session.time_weather {
@@ -412,6 +489,21 @@ fn main() -> std::io::Result<()> {
                                 }
                             }
                         }
+                        Packet::VehicleSync { vehicles, .. } => {
+                            if let Some(sender) = peers.get_mut(&addr) {
+                                sender.last_seen = Instant::now();
+                                let sid = sender.session_id;
+                                let pid = sender.state.net_id;
+                                if let Some(s) = sessions.get_mut(&sid) {
+                                    for mut v in vehicles {
+                                        v.owner_id = pid;
+                                        let key = if v.veh_net_id != 0 { v.veh_net_id } else { pid };
+                                        v.veh_net_id = key;
+                                        s.vehicles.insert(key, v);
+                                    }
+                                }
+                            }
+                        }
                         _ => {}
                     }
                 }
@@ -473,8 +565,20 @@ fn main() -> std::io::Result<()> {
                         peers: session_peers,
                     }
                     .encode();
-                    for addr in addrs {
+                    for addr in &addrs {
                         let _ = socket.send_to(&snap, addr);
+                    }
+                    if let Some(s) = sessions.get(&sid)
+                        && !s.vehicles.is_empty()
+                    {
+                        let vsync = Packet::VehicleSync {
+                            server_tick: tick,
+                            vehicles: s.vehicles.values().copied().collect(),
+                        }
+                        .encode();
+                        for addr in &addrs {
+                            let _ = socket.send_to(&vsync, addr);
+                        }
                     }
                 }
             }

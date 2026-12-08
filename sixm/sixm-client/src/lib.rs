@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use sixm_proto::{
     FLAG_NO_STOCK_BLIPS, FLAG_NO_STOCK_NPCS, Packet, PlayerState, RosterMember, STATE_HAVE_PED,
-    SessionConfig, fnv1a32, fnv1a64,
+    STATE_IN_VEHICLE, SessionConfig, VehicleState, fnv1a32, fnv1a64,
 };
 
 const DLL_PROCESS_ATTACH: u32 = 1;
@@ -32,6 +32,15 @@ const ENTITY_POOL_RVA: usize = 0x099A_AFF8;
 const REQUEST_MODEL_RVA: usize = 0x0446_1060;
 const HAS_MODEL_LOADED_RVA: usize = 0x04F1_6110;
 const CHEAT_SPAWN_VEHICLE_RVA: usize = 0x0301_1D30;
+const CLOCK_SET_TIME_RVA: usize = 0x01AB_9B20;
+const WEATHER_SET_NOW_PERSIST_RVA: usize = 0x0237_1E60;
+const VEHICLE_REQUEST_FIX_RVA: usize = 0x01D1_B1C0;
+const PLAYER_VEHICLE_PTR_RVA: usize = 0x0AB7_60C8;
+
+static PENDING_TIME_WEATHER: Mutex<Option<(u8, u8, u32)>> = Mutex::new(None);
+static PENDING_FIX_VEH: AtomicBool = AtomicBool::new(false);
+static LOCAL_IN_VEH: AtomicBool = AtomicBool::new(false);
+static REMOTE_VEHICLES: Mutex<Vec<VehicleState>> = Mutex::new(Vec::new());
 
 #[repr(C)]
 struct CallContext {
@@ -122,6 +131,45 @@ fn chat_poll() -> Option<String> {
         None
     } else {
         Some(String::from_utf8_lossy(&buf[..n]).into_owned())
+    }
+}
+
+unsafe fn process_world_and_vehicle_actions(base: usize) {
+    let cur_veh = unsafe { *((base + PLAYER_VEHICLE_PTR_RVA) as *const usize) };
+    let in_veh = sane_ptr(cur_veh);
+    LOCAL_IN_VEH.store(in_veh, Ordering::Relaxed);
+
+    if PENDING_FIX_VEH.swap(false, Ordering::AcqRel) {
+        if in_veh {
+            let fix_ptr = base + VEHICLE_REQUEST_FIX_RVA;
+            let sig_ok = unsafe { std::slice::from_raw_parts(fix_ptr as *const u8, 4) } == [0x56, 0x48, 0x83, 0xEC];
+            if sig_ok {
+                let fix_fn: extern "C" fn(usize) = unsafe { std::mem::transmute(fix_ptr) };
+                fix_fn(cur_veh);
+                chat_push("[SixM] Vehicle repaired.");
+            }
+        } else {
+            chat_push("[SixM] Not in a vehicle.");
+        }
+    }
+
+    if let Ok(mut tw) = PENDING_TIME_WEATHER.lock()
+        && let Some((h, m, w)) = tw.take()
+    {
+        unsafe {
+            let clk_ptr = base + CLOCK_SET_TIME_RVA;
+            if std::slice::from_raw_parts(clk_ptr as *const u8, 4) == [0x56, 0x57, 0x53, 0x48] {
+                let set_clock: extern "C" fn(i32, i32, i32) = std::mem::transmute(clk_ptr);
+                set_clock(i32::from(h % 24), i32::from(m % 60), 0);
+            }
+            if w != u32::MAX {
+                let w_ptr = base + WEATHER_SET_NOW_PERSIST_RVA;
+                if std::slice::from_raw_parts(w_ptr as *const u8, 4) == [0x56, 0x57, 0x48, 0x83] {
+                    let set_weather: extern "C" fn(u32, u8) = std::mem::transmute(w_ptr);
+                    set_weather(w, 0);
+                }
+            }
+        }
     }
 }
 
@@ -449,6 +497,7 @@ unsafe fn sample_local_player_and_filter_blips(base: usize) {
     }
 
     unsafe { process_pending_spawn(base) };
+    unsafe { process_world_and_vehicle_actions(base) };
 
     if NO_STOCK_BLIPS.load(Ordering::Relaxed) {
         let pool = unsafe { *((base + BLIP_POOL_RVA) as *const usize) };
@@ -669,11 +718,15 @@ fn client_worker() {
                     vx,
                     vy,
                     vz,
-                    flags: if HAVE_PLAYER_PED.load(Ordering::Relaxed) {
+                    flags: (if HAVE_PLAYER_PED.load(Ordering::Relaxed) {
                         STATE_HAVE_PED
                     } else {
                         0
-                    },
+                    }) | (if LOCAL_IN_VEH.load(Ordering::Relaxed) {
+                        STATE_IN_VEHICLE
+                    } else {
+                        0
+                    }),
                 })
                 .encode();
                 let _ = sock.send_to(&pkt, &target);
@@ -737,6 +790,49 @@ fn client_worker() {
                         });
                     }
                     chat_push(&format!("[SixM] Requesting vehicle '{arg}' (0x{h:08X})..."));
+                }
+            } else if trimmed.eq_ignore_ascii_case("/fix") {
+                PENDING_FIX_VEH.store(true, Ordering::Release);
+            } else if trimmed.eq_ignore_ascii_case("/help") {
+                chat_push("[SixM] Commands: /car <name>, /fix, /time <hh> [mm], /weather <id>, /players");
+            } else if trimmed.eq_ignore_ascii_case("/players") {
+                if let Ok(rm) = ROSTER_MEMBERS.lock() {
+                    let list: Vec<String> = rm.iter().map(|m| format!("#{} {}", m.net_id, m.name)).collect();
+                    chat_push(&format!("[SixM] Online ({}): {}", rm.len(), list.join(", ")));
+                }
+            } else if let Some(rest) = trimmed.strip_prefix("/time ") {
+                let mut parts = rest.split_whitespace();
+                if let Some(h) = parts.next().and_then(|s| s.parse::<u8>().ok()) {
+                    let m = parts.next().and_then(|s| s.parse::<u8>().ok()).unwrap_or(0);
+                    if let Ok(mut tw) = PENDING_TIME_WEATHER.lock() {
+                        *tw = Some((h % 24, m % 60, u32::MAX));
+                    }
+                    if net_id.is_some() {
+                        let pkt = Packet::TimeWeather {
+                            clock_hour: h % 24,
+                            clock_min: m % 60,
+                            clock_rate_ms: 0,
+                            weather_hash: u32::MAX,
+                        };
+                        let _ = sock.send_to(&pkt.encode(), &target);
+                    }
+                    chat_push(&format!("[SixM] Time set to {:02}:{:02}", h % 24, m % 60));
+                }
+            } else if let Some(rest) = trimmed.strip_prefix("/weather ") {
+                if let Ok(w) = rest.trim().parse::<u32>() {
+                    if let Ok(mut tw) = PENDING_TIME_WEATHER.lock() {
+                        *tw = Some((12, 0, w));
+                    }
+                    if net_id.is_some() {
+                        let pkt = Packet::TimeWeather {
+                            clock_hour: 12,
+                            clock_min: 0,
+                            clock_rate_ms: 0,
+                            weather_hash: w,
+                        };
+                        let _ = sock.send_to(&pkt.encode(), &target);
+                    }
+                    chat_push(&format!("[SixM] Weather set to #{w}"));
                 }
             } else if let Some(id) = net_id
                 && !trimmed.is_empty()
@@ -820,10 +916,34 @@ fn client_worker() {
                         clock_rate_ms,
                         weather_hash,
                     } => {
+                        if let Ok(mut tw) = PENDING_TIME_WEATHER.lock() {
+                            *tw = Some((clock_hour, clock_min, weather_hash));
+                        }
                         log_line(&format!(
                             "[sixm-client] time_weather {:02}:{:02} rate={clock_rate_ms}ms weather=0x{weather_hash:08x}",
                             clock_hour, clock_min
                         ));
+                    }
+                    Packet::ResourceManifest {
+                        server_name,
+                        max_clients,
+                        resources,
+                    } => {
+                        let names: Vec<String> = resources
+                            .iter()
+                            .map(|r| format!("{}({})", r.name, r.stream_files))
+                            .collect();
+                        let summary = format!(
+                            "[SixM] {server_name} (max {max_clients}) | resources: {}",
+                            names.join(", ")
+                        );
+                        log_line(&summary);
+                        chat_push(&summary);
+                    }
+                    Packet::VehicleSync { vehicles, .. } => {
+                        if let Ok(mut rv) = REMOTE_VEHICLES.lock() {
+                            *rv = vehicles;
+                        }
                     }
                     Packet::Waypoint {
                         net_id: pid,

@@ -10354,19 +10354,10 @@ impl<'a> Lower<'a> {
                 float(self, r)
             }
             "v_rcp_f32" | "v_rcp_iflag_f32" => {
-                // The host's f32 divide is not exact (D3D allows 2.5 ULP; NVIDIA's `1/x` is
-                // off by one ULP for some x). Where a rounding to a whole number reads the
-                // reciprocal soon after ([`Self::rcp_quantized`]) that ULP can be a
-                // whole step: the title takes `ceil(w * rcp(w / 2))` for a scale of 2, which
-                // one ULP high makes 3 (1/984 at a 1968 wide render). There the quotient is
-                // corrected to the rounded reciprocal ([`Self::rcp_rounded`]); `v_rcp_iflag_f32`
-                // stays as it is.
                 let a = f(self, 0)?;
                 let one = self.s.m.f32(1.0f32.to_bits());
                 let r = self.s.m.bin(c, Bin::SDiv, one, a);
-                let r = if inst.name() == "v_rcp_f32"
-                    && self.rcp_quantized(inst)
-                {
+                let r = if inst.name() == "v_rcp_f32" && self.rcp_quantized(inst) {
                     self.rcp_rounded(a, r)
                 } else {
                     r
@@ -11388,6 +11379,22 @@ impl<'a> Lower<'a> {
         }
         let r = {
             let (mut a, mut b) = (self.half_src(inst, 0)?, self.half_src(inst, 1)?);
+            let k16 = self.s.m.i32(16);
+            let sext = |l: &mut Self, x: V| {
+                let t = l.s.m.bin(c, Bin::Shl, x, k16);
+                l.s.m.bin(c, Bin::AShr, t, k16)
+            };
+            if name.ends_with("_i16") {
+                a = sext(self, a);
+                b = sext(self, b);
+            }
+            let k15 = self.s.m.i32(15);
+            match name {
+                "v_add_nc_u16" => self.s.m.bin(c, Bin::Add, a, b),
+                "v_sub_nc_u16" => self.s.m.bin(c, Bin::Sub, a, b),
+                "v_subrev_nc_u16" => self.s.m.bin(c, Bin::Sub, b, a),
+                "v_mul_lo_u16" => self.s.m.bin(c, Bin::Mul, a, b),
+                "v_lshlrev_b16" | "v_lshrrev_b16" | "v_ashrrev_i16" => {
                     // src0 is the shift (4 bits), src1 the value.
                     let sh = self.s.m.bin(c, Bin::And, a, k15);
                     let x = if name == "v_ashrrev_i16" {
@@ -14718,9 +14725,6 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 
-    /// Whether a rounding to a whole number ([`RCP_QUANTIZERS`]) reads the reciprocal `inst`
-    /// writes after at most [`RCP_QUANT_DEPTH`] float multiplies or adds ([`RCP_CARRIERS`]);
-    /// moves, selects and phis count none.
     fn rcp_quantized(&self, inst: &Inst) -> bool {
         let p = self.x.p;
         let r = &self.readers;
@@ -14767,8 +14771,6 @@ impl<'a> Lower<'a> {
         false
     }
 
-    /// `r`, the host's quotient `1 / a` (within a few ULP), moved to the reciprocal rounded
-    /// to nearest.
     fn rcp_rounded(&mut self, a: V, r: V) -> V {
         let c = self.cur;
         let k = |l: &mut Self, v: u32| l.s.m.i32(v);
@@ -14879,41 +14881,16 @@ fn is_type_neutral_passthrough(u: &Inst, regs: &[Reg]) -> bool {
 }
 
 const RCP_EXP_MAX: u32 = 251;
-
-const RCP_QUANTIZERS: &[&str] = &[
-    "v_ceil_f32",
-    "v_floor_f32",
-    "v_trunc_f32",
-    "v_rndne_f32",
-    "v_fract_f32",
-    "v_cvt_u32_f32",
-    "v_cvt_i32_f32",
-    "v_cvt_flr_i32_f32",
-    "v_cvt_rpi_i32_f32",
-];
-
 const RCP_QUANT_DEPTH: u32 = 1;
-
+const RCP_QUANTIZERS: &[&str] = &[
+    "v_ceil_f32", "v_floor_f32", "v_trunc_f32", "v_rndne_f32", "v_fract_f32",
+    "v_cvt_u32_f32", "v_cvt_i32_f32", "v_cvt_flr_i32_f32", "v_cvt_rpi_i32_f32",
+];
 const RCP_CARRIERS: &[&str] = &[
-    "v_mul_f32",
-    "v_mul_legacy_f32",
-    "v_mac_f32",
-    "v_mac_legacy_f32",
-    "v_fmac_f32",
-    "v_fmac_legacy_f32",
-    "v_mad_f32",
-    "v_madak_f32",
-    "v_madmk_f32",
-    "v_mad_legacy_f32",
-    "v_fma_f32",
-    "v_fmaak_f32",
-    "v_fmamk_f32",
-    "v_fma_legacy_f32",
-    "v_add_f32",
-    "v_sub_f32",
-    "v_subrev_f32",
-    "v_min_f32",
-    "v_max_f32",
+    "v_mul_f32", "v_mul_legacy_f32", "v_mac_f32", "v_mac_legacy_f32",
+    "v_fmac_f32", "v_fmac_legacy_f32", "v_mad_f32", "v_madak_f32", "v_madmk_f32",
+    "v_mad_legacy_f32", "v_fma_f32", "v_fmaak_f32", "v_fmamk_f32", "v_fma_legacy_f32",
+    "v_add_f32", "v_sub_f32", "v_subrev_f32", "v_min_f32", "v_max_f32",
 ];
 
 #[cfg(test)]
@@ -14924,9 +14901,7 @@ fn rcp_rounded_bits(a: u32, r: u32) -> u32 {
     }
     let ma = a & 0x7F_FFFF | 0x80_0000;
     let d = ma.wrapping_mul(r & 0x7F_FFFF | 0x80_0000) as i32;
-    let inv = f32::from_bits(r & 0x7FFF_FFFF)
-        * f32::from_bits(a & 0x7F80_0000)
-        * f32::from_bits(0x3400_0000);
+    let inv = f32::from_bits(r & 0x7FFF_FFFF) * f32::from_bits(a & 0x7F80_0000) * f32::from_bits(0x3400_0000);
     let off = (d as f32 * inv).round_ties_even() as i32;
     let rb = r.wrapping_sub(off as u32);
     let d2 = (ma.wrapping_mul(rb & 0x7F_FFFF | 0x80_0000) << 1) as i32;
@@ -14937,11 +14912,7 @@ fn rcp_rounded_bits(a: u32, r: u32) -> u32 {
 #[cfg(test)]
 mod rcp_tests {
     use super::rcp_rounded_bits;
-
-    fn rounded(a: f32) -> u32 {
-        ((1.0 / f64::from(a)) as f32).to_bits()
-    }
-
+    fn rounded(a: f32) -> u32 { ((1.0 / f64::from(a)) as f32).to_bits() }
     #[test]
     fn a_quotient_a_few_ulps_off_is_moved_to_the_rounded_reciprocal() {
         let mut values = vec![984.0f32, 992.0, 1000.0, 1.0, 2.0, 0.5, 3.0, 0.1, -7.3];
@@ -14949,9 +14920,7 @@ mod rcp_tests {
         values.extend([f32::MIN_POSITIVE, f32::MIN_POSITIVE * 1.5, 2.0f32.powi(124) * 1.7]);
         let mut x = 0x1234_5678u32;
         for _ in 0..20_000 {
-            x ^= x << 13;
-            x ^= x >> 17;
-            x ^= x << 5;
+            x ^= x << 13; x ^= x >> 17; x ^= x << 5;
             let e = 1 + x % 251;
             values.push(f32::from_bits(x & 0x807F_FFFF | e << 23));
         }
@@ -14970,7 +14939,6 @@ mod rcp_tests {
         assert_eq!(rcp_rounded_bits(984.0f32.to_bits(), 0x3A85_3409), 0x3A85_3408);
         assert_eq!(rcp_rounded_bits(2.0f32.to_bits(), 0x3EFF_FFFB), 0x3F00_0000);
     }
-
     #[test]
     fn zero_denormals_infinities_and_nans_keep_the_quotient() {
         for a in [0.0f32, -0.0, 1e-40, f32::INFINITY, f32::NAN, 2.0f32.powi(125), f32::MAX] {

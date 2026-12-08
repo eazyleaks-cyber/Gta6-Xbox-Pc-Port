@@ -2138,6 +2138,31 @@ pub fn settings(blake3_hex: &str, base: usize) {
     ez_hle::settings::hooked(m, live);
 }
 
+/// Holds the title's world LOD scale at the value `lod_scale` asked for.
+pub fn lod_scale(blake3_hex: &str, base: usize) {
+    const WITHOUT: &str = "the title's LOD start-up wins after it runs";
+    let Some(r) = ez_game::hooks::hooks(blake3_hex).and_then(|h| h.lod_scale.as_ref()) else {
+        tracing::warn!("hook: none for this build (lod scale hold): {WITHOUT}");
+        return;
+    };
+    ez_hle::settings::lod_scale_at(base + r.scale);
+    if ez_hle::settings::live() {
+        return;
+    }
+    tracing::info!(
+        "settings: the update's condition is not watched: object detail distance held by a thread"
+    );
+    let started = std::thread::Builder::new().name("ez-lod".to_owned()).spawn(|| loop {
+        ez_hle::settings::lod_scale_once();
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    });
+    if let Err(error) = started {
+        tracing::warn!(
+            "settings: object detail distance is not held, its thread did not start: {error}"
+        );
+    }
+}
+
 /// The title's camera selector as it was, the accessor of the object that
 /// holds the view mode, and the mode's offset in it
 /// (`ez_game::hooks::FirstPerson`).
